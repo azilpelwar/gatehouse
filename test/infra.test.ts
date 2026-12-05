@@ -25,7 +25,7 @@ describe('config', () => {
     expect(c.webhookRetryBaseSeconds).toBe(2);
     expect(c.webhookAllowedHosts).toEqual([]);
     expect(c.jwtSecret).toBeUndefined();
-    expect(c.rateLimitPerMinute).toBe(20_000);
+    expect(c.rateLimitPerMinute).toBe(1_000_000);
   });
 
   it('treats empty secrets as unset and rejects short ones', () => {

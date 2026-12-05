@@ -79,7 +79,7 @@ erDiagram
         text ends_at_local
         timestamptz starts_at
         timestamptz ends_at "CHECK ends_at > starts_at"
-        text status "CHECK in (draft, published, cancelled); INDEX (status, created_at, id)"
+        text status "CHECK in (draft, published, cancelled); partial INDEX (created_at, id) WHERE published"
         timestamptz created_at
         timestamptz updated_at
     }
@@ -93,7 +93,7 @@ erDiagram
         uuid id PK
         uuid event_id FK
         text name "UNIQUE (event_id, lower(name))"
-        bigint price_cents "CHECK 0..100000000"
+        int price_cents "CHECK 0..100000000 (fits int4)"
         int quantity "CHECK 1..1000000"
         int max_per_order "CHECK 1..1000, DEFAULT 10"
         timestamptz sales_start "nullable"
@@ -231,6 +231,7 @@ is re-read and re-checked: never trust a value read before the lock.
 | L0 | `pg_advisory_xact_lock(hash(user, scope, idempotency key))` or `hash('login', lower(email))` | exclusive |
 | L1 | `orgs` row (only membership changes) | `FOR UPDATE` |
 | L2 | `events` row | `FOR UPDATE` (edit, publish, cancel) or `FOR SHARE` (everything else that depends on the event's status) |
+| L2m | the caller's `memberships` row, right after L2 (or first when there is no L2) | `FOR SHARE`: re-checks the caller is still a member; their removal waits for this write (D-059) |
 | L3 | `ticket_types` rows, **sorted by id** | `FOR UPDATE` |
 | L4 | `orders` rows, sorted by id | `FOR UPDATE` |
 | L5 | `tickets` rows, sorted by id | `FOR UPDATE` (or the conditional `UPDATE` itself) |
@@ -262,8 +263,9 @@ an order must include all of that order's types in its L3 batch.
 | Buyer cancel / expiry sweep (per order) | L2 share → L3 **all** the order's types → L4 order → release + promote (L6) |
 | Refund | L0 key → L2 share → L3 **all** the order's types → L4 order → L5 tickets → release + promote (L6) |
 | Event cancel | L2 event **update** → L3 all its types → L4 all its orders → L5 all its tickets → delete L6 |
-| Ticket type create / PATCH | L2 share (status check) → L3 the type (PATCH) |
-| Event PATCH / publish | L2 update |
+| Event create | L1 org `FOR KEY SHARE` (the lock its FK check needs, taken first) → L2m → insert |
+| Ticket type create / PATCH | L2 share (status check) → L2m → L3 the type (PATCH) |
+| Event PATCH / publish | L2 update → L2m |
 | Check-in | L2 share → L5 `UPDATE tickets ... WHERE code=$1 AND event_id=$2 AND status='valid'` |
 | CSV import | L2 share → L3 named types ∪ types of overdue orders → L4 overdue orders (inline expiry) → insert comp tickets |
 | Waitlist join | L2 share → L3 type ∪ types of overdue orders → L4 overdue orders (inline expiry) → L6 |

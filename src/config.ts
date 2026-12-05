@@ -17,7 +17,9 @@ const envSchema = z.object({
   DB_POOL_MAX: z.coerce.number().int().min(1).max(200).default(20),
   LOG_LEVEL: z.enum(['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent']).default('info'),
   // Per-IP backstop against floods only (D-012). Login lockout is per email and DB-backed.
-  RATE_LIMIT_PER_MINUTE: z.coerce.number().int().min(1).default(20_000),
+  // Flood backstop only (D-012): every client usually reaches the app from Docker's gateway IP, so the default sits
+  // far above what the 50-client benchmark (SPEC:347) sends. The per-email login lockout (SPEC:147) is separate.
+  RATE_LIMIT_PER_MINUTE: z.coerce.number().int().min(1).default(1_000_000),
   // SPEC:147: more than 10 failed logins for one email within this window → 429 (D-015). Lowered only in tests.
   LOGIN_FAILURE_WINDOW_SECONDS: z.coerce.number().int().min(1).max(3600).default(60),
   // Password hashes allowed to wait for a worker before register/login answer 429 (D-057). ~6 ms each at 4 workers.

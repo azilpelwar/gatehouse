@@ -328,4 +328,22 @@ describe('429 from the rate limiter', () => {
       await limited.close();
     }
   });
+
+  it('with the default limit, a burst from one IP above the old 20,000/min backstop gets no 429 (D-012)', async () => {
+    const app = await createTestApp();
+    await app.ready();
+    try {
+      // 50 concurrent clients, as in the latency benchmark (SPEC:347), on a route that needs no database.
+      const statuses = new Map<number, number>();
+      for (let batch = 0; batch < 420; batch++) {
+        const results = await Promise.all(
+          Array.from({ length: 50 }, () => app.inject({ method: 'GET', url: '/api/events?org=x' })),
+        );
+        for (const r of results) statuses.set(r.statusCode, (statuses.get(r.statusCode) ?? 0) + 1);
+      }
+      expect(Object.fromEntries(statuses)).toEqual({ 200: 21_000 });
+    } finally {
+      await app.close();
+    }
+  }, 60_000);
 });

@@ -237,6 +237,10 @@ owners removing each other at once give one `204` and one `404` (D-019).
 
 ### Time zone rules (SPEC:168–175)
 - `timezone`: IANA name, validated with `Intl.DateTimeFormat` (unknown → `400 validation_error`). ≤ 64 chars.
+  Offsets like `+05:00` are not zone names → 400. A name in other casing is stored canonically (`america/toronto` →
+  `America/Toronto`); aliases are stored as sent (D-058).
+- Any year is accepted as long as the UTC instant falls in years 0001–9999 (so every returned timestamp has a 4-digit
+  year); otherwise 400 `validation_error` naming the field (D-058).
 - `starts_at_local` / `ends_at_local`: `YYYY-MM-DDTHH:mm` or `YYYY-MM-DDTHH:mm:ss`, no offset/`Z` (offset → 400
   `validation_error`). Echoed back as `YYYY-MM-DDTHH:mm` when seconds are 0, else with seconds (D-021).
 - Non-existent local time (DST gap) → `400 invalid_local_time`. Ambiguous (DST overlap) → earlier instant.
@@ -297,7 +301,7 @@ Empty body → 200, unchanged. Allowed on draft and published events.
 | `price_cents` | integer | required, 0–100,000,000 inclusive |
 | `quantity` | integer | required, 1–1,000,000 inclusive |
 | `max_per_order` | integer | optional, 1–1,000 inclusive, default **10** |
-| `sales_start` | string \| null | optional, ISO 8601 with `Z` or offset; stored UTC |
+| `sales_start` | string \| null | optional, `YYYY-MM-DDTHH:mm:ss[.ffffff]` + `Z` or `±HH:mm`, at most 6 fraction digits (more → 400); stored UTC to the microsecond; returned as `.sssZ`, or `.ssssssZ` when sub-millisecond digits are set (D-058) |
 | `sales_end` | string \| null | optional, as above; if both set, `sales_end` > `sales_start` (D-025) |
 
 Sales are open when `(sales_start is null or now ≥ sales_start) and (sales_end is null or now < sales_end) and
@@ -307,7 +311,10 @@ pending order or waitlist promotion (D-036). Creating ticket types is allowed on
 - `401` → `404` → `400` → `409 event_cancelled`
 
 ### `PATCH /api/orgs/{orgId}/events/{eventId}/ticket-types/{ttId}` — owner, staff
-Any subset of create fields; only sent fields change. Price changes affect new orders only.
+A caller removed from the org while their write waits for the event lock gets 404 and nothing changes (D-059).
+Any subset of create fields; only sent fields change. `sales_start`/`sales_end` accept `null` to clear the bound;
+`null` for any other field → 400. The merged window must still have `sales_end` > `sales_start`. Renaming to another
+type's name (any casing) → 400 (D-024). Empty body → 200, unchanged. Price changes affect new orders only.
 - `200 {"ticket_type": {ticket_type}}`
 - `401` → `404` → `400` → `409 event_cancelled` → `409 quantity_below_sold` (new quantity < sold + held; equal is OK)
 

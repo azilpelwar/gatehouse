@@ -47,6 +47,30 @@ export async function findRole(db: Db, orgId: string, userId: string): Promise<R
   return rows[0]?.role;
 }
 
+/**
+ * L1 in shared form, for writes that insert a row referencing the org (event create). It is the lock the foreign-key
+ * check would take anyway (FOR KEY SHARE), taken up front so the order is org → membership, the same as member
+ * removal and role changes (L1 FOR UPDATE → membership row). Taking the membership first and letting the FK check
+ * lock the org later deadlocks with a concurrent removal (D-059). False if the org is gone.
+ */
+export async function lockOrgKeyShare(db: Db, orgId: string): Promise<boolean> {
+  const { rowCount } = await db.query('SELECT 1 FROM orgs WHERE id = $1 FOR KEY SHARE', [orgId]);
+  return rowCount === 1;
+}
+
+/**
+ * Re-check, inside a write transaction, that the caller is still a member, and keep them one until commit: the row is
+ * locked FOR SHARE, so a concurrent removal (DELETE) or role change waits for this transaction. Taken right after the
+ * L2 event lock (D-059). Undefined if they were removed while this request waited.
+ */
+export async function lockMembershipShare(db: Db, orgId: string, userId: string): Promise<Role | undefined> {
+  const { rows } = await db.query<{ role: Role }>(
+    'SELECT role FROM memberships WHERE org_id = $1 AND user_id = $2 FOR SHARE',
+    [orgId, userId],
+  );
+  return rows[0]?.role;
+}
+
 /** The caller's membership as the lock re-check needs it: role, and who last changed that role. */
 export async function findMembership(
   db: Db,

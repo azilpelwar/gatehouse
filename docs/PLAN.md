@@ -44,7 +44,7 @@ mine with role · non-member GET → 404 · members list · add member: 201, unk
 roles), staff caller 403 · PATCH/DELETE non-member target 404 · last owner demote/remove 409 · **concurrency**: two
 owners demote each other in parallel → exactly one 200, one 409, one owner remains · removed member loses access (404).
 
-### 3. `events` — events, ticket types, publish, public routes (cancel comes in slice 9)
+### 3. `events` — events, ticket types, publish, public routes (cancel comes in slice 9) ✅ done
 Tables: `events`, `ticket_types`.
 Tests: create draft 201, UTC conversion (`2027-03-14T10:00` Toronto → `14:00Z`, after DST) · DST gap
 `2027-03-14T02:30` → 400 `invalid_local_time` · overlap `2027-11-07T01:30` Toronto → earlier (`05:30Z`) · unknown tz
@@ -162,6 +162,15 @@ Each fires the two operations in parallel ~20 times and asserts the end state pl
   `refunded_cents` = Σ prices of tickets voided by refund or cancellation; no ticket in two refunds.
 
 ### Then
+**Requested for `/load-test` (human, 2026-12-05):** implement and run the SPEC:347 benchmark for
+`GET /api/events` and `GET /api/events/{eventId}` on an **isolated** seeded stack (its own compose project and volume,
+not the dev DB) with 100 events, 10,000 tickets and 5,000 ledger entries in one org. Default list `limit`, 50
+concurrent clients, each route tagged with its own `p(95)<500` threshold. Check every successful response's shape
+(list: `items` of 50 events + `next_cursor`; detail: `{event, ticket_types}`), and count and report every non-200 by
+status, including 429, failing the run on any. Fast error responses must never help the latency gate pass. A
+preliminary run (2026-12-05, 100 events × 3 types only, no tickets or ledger yet): list p95 24 ms, detail p95 32 ms,
+0 failures at the 1,000,000/min default (D-012).
+
 `/edge-cases` → `/security-review` → `/redteam` (mid-way: run after slice 6) → `/load-test` (seed: 1 org, 100
 events, 10,000 tickets, 5,000 ledger entries; p95 < 500 ms at 50 VUs on the routes in SPEC:347) → `/docs`
 (README, ARCHITECTURE, root `DECISIONS.md` + `HARNESS.md` per D-046) → `/ship` (`make fresh-clone`).
@@ -193,7 +202,7 @@ Addenda will arrive mid-event (SPEC:17): handle each with `/change-request`.
 | Webhook exactly-once across restart | SPEC:335 | transactional outbox + leased worker; same `id` per retry |
 | DST conversion | SPEC:173–174 | round-trip via Intl, explicit gap/overlap tests |
 | p95 on lists with 10k tickets | SPEC:347 | composite indexes `(scope, created_at, id)`, keyset cursor, ledger SUM on index, pool 20 |
-| Rate limiter blocks the graders | harness default 10/min | per-email lockout only + high per-IP backstop (D-012) |
+| Rate limiter blocks the graders | harness default 10/min; all clients share Docker's gateway IP | per-email lockout + 1,000,000/min per-IP backstop (D-012); burst test in `test/errors.test.ts` |
 | CSV formula injection, huge uploads | SPEC:303, 308, 313 | escaping (D-038), multipart limits, row cap |
 | Secrets in logs | SPEC:348 | pino redact `authorization`, `password`, `card_number`, `secret`, `token`; never log bodies |
 | Release checks pass while spec targets fail | smoke p95 is blended on an empty DB; boot check used to count iterations, not time (D-052) | Release gates above; wall-clock deadline including build |
@@ -298,6 +307,6 @@ Each line: what a hidden test can catch → what we do · SPEC line.
 
 ## Open questions (answer in chat; defaults are already planned)
 1. D-005: spec says 24 h tokens; harness says ≤ 1 h. Planned: spec (24 h + server-side revocation).
-2. D-012: harness wants 10/min per IP on `/auth/*`, which would likely fail the hidden tests. Planned: per-email lockout
-   + high per-IP backstop.
+2. ~~D-012: harness wants 10/min per IP on `/auth/*`, which would likely fail the hidden tests.~~ **Resolved:** per-email
+   lockout + per-IP backstop of 1,000,000/min (the old 20,000/min returned 429 to 92 % of a 50-client k6 run).
 3. D-050: spec says unexpected fields get a 4xx; AGENTS.md says strip them. Planned: reject with 400.

@@ -9,6 +9,7 @@ import { pool } from './db/pool.js';
 import { loadSecrets, type Secrets } from './db/secrets.js';
 import { errors } from './lib/errors.js';
 import { authRoutes } from './modules/auth/routes.js';
+import { eventRoutes } from './modules/events/routes.js';
 import { healthRoutes } from './modules/health/routes.js';
 import { orgRoutes } from './modules/orgs/routes.js';
 import { auth } from './plugins/auth.js';
@@ -92,6 +93,7 @@ export async function buildApp(opts: BuildAppOptions = {}): Promise<FastifyInsta
       await api.register(healthRoutes);
       await api.register(authRoutes);
       await api.register(orgRoutes);
+      await api.register(eventRoutes);
     },
     { prefix: '/api' },
   );

@@ -93,7 +93,14 @@ mentions CLAUDE.md as an allowed harness file), webhook features (lines 45–46,
 - Decision: implement SPEC:147 exactly (DB-backed, not in memory). Add a global per-IP limiter with a high default
   (`RATE_LIMIT_PER_MINUTE`, default 20,000), as a backstop against floods only. Over the limit → 429 `rate_limited`.
 - Trade-off: weaker protection against credential stuffing across many emails. Listed in README limitations.
-  **Open question for the human.**
+- **Resolved (2026-12-05, human): the backstop default is 1,000,000/min per IP.** A k6 run at 50 clients served about
+  2,550 req/s, and 92 % of requests got 429 under the old 20,000/min (≈ 333/s). Clients reaching the app through
+  Docker's published port usually all appear as Docker's gateway IP (`trustProxy` is off), so the graders' benchmark
+  (SPEC:347) would share one bucket wherever it runs. 1,000,000/min (≈ 16,700/s) is above what the app can serve, so
+  it only stops real floods. `RATE_LIMIT_PER_MINUTE` still overrides it. The per-email login lockout (SPEC:147) is
+  unchanged. Test: a 21,000-request burst from one IP with the default config gets no 429.
+- Trade-off: almost no request-flood protection from one IP. A real deployment should rate-limit at a reverse proxy
+  that sees the client's IP. To go in README "Known limitations" in the `/docs` step.
 
 ## D-013 Email casing
 - Stored as registered (trimmed). Uniqueness via a unique index on `lower(email)`. All lookups (login, add member,
@@ -454,3 +461,53 @@ mentions CLAUDE.md as an allowed harness file), webhook features (lines 45–46,
   429 `rate_limited` "Server is busy, try again shortly" at once, and a turned-away login is not counted as a failure.
 - Trade-off: under extreme bursts some valid logins get 429 and must retry. The limit is per process, which is
   correct because it guards this process's CPU, not shared data.
+
+## D-058 Event input details settled in the events slice
+- Context: SPEC:168–186 leave open which zone names count as IANA, what years are valid, and how a few errors rank.
+- Decision:
+  - **Zones**: a name must look like an IANA name (`Area/Location`, `UTC`, `Etc/GMT+5`, ≤ 64 chars) **and** be
+    accepted by `Intl.DateTimeFormat`. Offsets such as `+05:00`, which Intl also accepts, are rejected (400
+    `validation_error`). Intl matches names case-insensitively, so `america/toronto` is accepted and stored in its
+    canonical casing (`America/Toronto`). Aliases (`US/Eastern`) are kept as sent. If a stored zone stops being
+    recognised after a tzdata update, a PATCH that changes the times gets 400 `validation_error`, never a 500.
+  - **Years**: any local time is accepted as long as the resulting UTC instant falls in years 0001–9999, else 400
+    `validation_error` naming the field (checked after `invalid_local_time`). Every timestamp the API returns must be a
+    4-digit-year ISO string (SPEC:36); 9999-12-31 in UTC−12 is year 10000 in UTC. *Revised in review: an earlier draft
+    limited years to 1970–9998, which rejected inputs the spec allows.* All timestamps go to Postgres as UTC ISO
+    text, because the `pg` driver serialises a JS `Date` through the machine's local zone and shifts old dates by
+    local-mean-time seconds.
+  - **`sales_start`/`sales_end` format and precision**: `YYYY-MM-DDTHH:mm:ss[.f…]` followed by `Z` or `±HH:mm`
+    (seconds required; `+0530` and `+05` are rejected), with **at most 6 fraction digits**. More digits → 400:
+    Postgres stores microseconds, and silently rounding a sales boundary could move it or merge two distinct
+    instants. Values are carried as integer epoch microseconds from parsing through storage and comparison
+    (`src/lib/micros.ts`), so `.0001Z` is stored as `.000100`. Responses use `.sssZ` like every other timestamp, and
+    `.ssssssZ` only when there are sub-millisecond digits, so a stored bound is never shown rounded. The UTC instant
+    must fall in years 0001–9999.
+  - **Ticket type names**: a duplicate (D-024) is a 400, so it ranks before 409 `event_cancelled`. The check runs
+    under the event lock; a parallel duplicate that slips past it hits the unique index and also gets 400.
+  - **PATCH on a cancelled event or its ticket types**: the merged body is validated first (400), then 409
+    `event_cancelled`, even for an empty body. On a ticket type, `sales_start`/`sales_end` accept `null` to clear the
+    bound; every other field rejects `null`.
+  - **No cap on ticket types per event.** Both detail routes return every type unpaginated (docs/API.md). Only
+    org members can create types, so the size of a public detail response is bounded by what an org chooses to
+    create. Accepted risk; revisit if load tests show large detail payloads.
+- Trade-off: past events before 1970 can't be entered, which no ticketing flow needs.
+
+## D-059 Event writes re-check membership under lock
+- Context: routes check membership in a preHandler, before the write transaction. A write queued behind another
+  transaction's event lock could commit after the caller's removal had committed, editing an org they no longer
+  belong to (SPEC:105, 119).
+- Decision: every event and ticket-type write, right after its L2 event lock, re-reads the caller's membership row
+  `FOR SHARE` (`lockMembershipShare`). Gone → 404, nothing written. While the write holds that row lock, a removal
+  (DELETE) or role change of the caller waits for the write to commit. So a write either completes before the removal
+  or sees it. Recorded in docs/ARCHITECTURE.md "Lock order".
+- Lock order with member changes, which take L1 org `FOR UPDATE` → membership row:
+  - Event edit, publish, ticket-type create/edit: L2 event → membership row. They never lock the org (updating
+    `events` columns and inserting `ticket_types` check FKs on `events`, not `orgs`), so there is no cycle.
+  - **Event create** inserts a row whose FK check takes `FOR KEY SHARE` on the org. *Revised in review:* the first
+    version locked the membership first and let the FK check lock the org afterwards, the reverse of member removal,
+    which deadlocks (and a removal that committed while creation waited still let the event be created). Now it takes
+    the org `FOR KEY SHARE` explicitly first (`lockOrgKeyShare`), then the membership, then inserts. Controlled tests
+    in `test/events.test.ts` cover both commit orders and assert zero deadlock retries.
+- Trade-off: one extra indexed read per write; a member removal can wait behind an in-flight event write (milliseconds).
+  Later org-scoped writes (orders by staff, check-in, refunds, webhooks) use the same helper.
