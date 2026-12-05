@@ -53,6 +53,11 @@ mentions CLAUDE.md as an allowed harness file), webhook features (lines 45–46,
 - Decision: `JWT_SECRET` and `CURSOR_SECRET` are read from env if set. If not, a 32-byte random value is generated on
   first boot and stored in `app_secrets`, so it survives `docker compose restart` and is reset by `down -v`. The
   Postgres password in compose comes from `${POSTGRES_PASSWORD:-…}` and the DB port is not published to the host.
+- Revised (2026-12-05, review): the app itself has no credential fallback. `DATABASE_URL` is required and the app
+  exits at startup with `Invalid environment: DATABASE_URL: is required` if it is unset. The only remaining default
+  is the dev `POSTGRES_PASSWORD` in `docker-compose.yml`, where SPEC:349 says config belongs; the DB is not
+  reachable from outside the compose network (D-054). Confirmed by the human (2026-12-05): keep
+  the compose default as the spec asks; no generated DB password.
 
 ## D-007 Password length 10–1,024 characters
 - Context: SPEC:143 (the harness default is a minimum of 8). Counted in characters (JS string length), inclusive.
@@ -284,6 +289,8 @@ mentions CLAUDE.md as an allowed harness file), webhook features (lines 45–46,
 ## D-045 Dependencies beyond the stack table
 - `@fastify/multipart` for the CSV import and cover uploads, which need multipart parsing with size limits. No tz
   library (native `Intl`) and no CSV library (small RFC 4180 parser with unit tests).
+- `fastify-plugin` (already a dependency of every `@fastify/*` plugin) so our own plugins (error handler, body
+  parser, auth) apply to the whole app instead of an encapsulated child. Dev only: `tsx` for `npm run dev`.
 
 ## D-046 Submission files
 - The hackathon wants `DECISIONS.md`, `README.md` and `HARNESS.md` at the repo root (SPEC:24–26). `docs/DECISIONS.md`
@@ -352,3 +359,22 @@ mentions CLAUDE.md as an allowed harness file), webhook features (lines 45–46,
 - Trade-off: one extra unlocked read per order creation, and at most ~1 s of false `sold_out` in a rare race. Never
   an oversell.
 
+
+## D-054 Local tests reach Postgres through a dev-only compose override
+- Context: D-006 keeps the DB port unpublished, but `npm test` runs on the host and needs Postgres. Port 5432 is
+  also often taken by a local Postgres.
+- Decision: `docker-compose.dev.yml` publishes the DB on `127.0.0.1:${DB_HOST_PORT:-55432}` only. `make db` (and so
+  `make test` / `make check`) loads it; plain `docker compose up` (graders, production) does not, so the DB stays
+  internal there. Tests use `TEST_DATABASE_URL`, default `postgres://app:app@localhost:55432/app_test`.
+- Trade-off: after a plain `docker compose up` the DB is recreated without the port; run `make db` again before
+  tests.
+
+## D-055 Router-level errors use the same envelope
+- Context: review found that a path with invalid percent-encoding (`/api/%`) got Fastify's own body
+  (`{"error":"Bad Request","code":"FST_ERR_BAD_URL",...}`). That reply comes from the router before any hook or the
+  error handler runs. Path params over 100 characters got a 414 the same way, skipping the auth check.
+- Decision: Fastify's `frameworkErrors` sends these errors through the same formatter as everything else. A
+  malformed URL → 400 `validation_error` "Malformed URL"; it can't be routed, so it can't be checked for auth first.
+  `maxParamLength` is raised to 2,048, so long ids route normally: 401 if unauthenticated, else `parseId` → 404.
+- The fresh-clone probe (`scripts/fresh-clone-check.sh`, changed at the human's request) now requires the exact
+  health contract (HTTP 200, JSON content type, body `{"status":"ok"}`) instead of any 2xx.

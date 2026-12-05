@@ -1,0 +1,15 @@
+node_modules
+dist
+coverage
+.git
+.harness
+chat-logs
+docs
+harness
+test
+load
+web
+.claude
+.env
+.env.*
+*.log

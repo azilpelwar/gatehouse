@@ -17,6 +17,7 @@ If code and this file disagree, the code is wrong unless SPEC.md says otherwise.
 | Unknown query params | ignored | D-050 |
 | Body on a route that takes none | ignored (logout, publish, cancel, pay is not one of these) | D-050 |
 | JSON body limit | 100 KB → 413 `payload_too_large` (D-011) | SPEC:65 |
+| Malformed URL | invalid percent-encoding in the path (e.g. `/api/%`) → 400 `validation_error` `"Malformed URL"`, in the standard envelope (D-055). Path ids of any length are routed normally, so auth (401) runs first and an over-long id is a 404 (D-008) | SPEC:350 |
 
 ### Error shape
 

@@ -12,8 +12,8 @@ down:          ## stop and remove volumes
 logs:
 	docker compose logs -f app
 
-db:            ## start only Postgres (for local tests)
-	docker compose up -d db
+db:            ## start only Postgres, published on 127.0.0.1:55432 for local tests (D-054)
+	docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d --wait db
 
 test: db
 	npm test

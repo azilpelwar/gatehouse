@@ -1,0 +1,7 @@
+# Local development only: publishes Postgres on 127.0.0.1:55432 (DB_HOST_PORT) so `npm test` on the host can reach it.
+# Used by `make db` (docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d db).
+# Plain `docker compose up` (what graders and production run) does not load this file (D-054).
+services:
+  db:
+    ports:
+      - '127.0.0.1:${DB_HOST_PORT:-55432}:5432'

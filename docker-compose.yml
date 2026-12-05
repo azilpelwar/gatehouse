@@ -1,0 +1,50 @@
+# `docker compose up` starts the API on http://localhost:8080 (SPEC runtime contract).
+# Every value is overridable from the environment; defaults are for local development only.
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: app
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-app}
+      POSTGRES_DB: app
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./docker/db-init.sql:/docker-entrypoint-initdb.d/10-db-init.sql:ro
+    # No host port: only the app reaches Postgres (D-006). `make db` publishes it on 127.0.0.1 for local tests
+    # via docker-compose.dev.yml.
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U app -d app']
+      interval: 1s
+      timeout: 3s
+      retries: 30
+    restart: unless-stopped
+
+  app:
+    build: .
+    ports:
+      - '8080:8080'
+    environment:
+      PORT: 8080
+      DATABASE_URL: postgres://app:${POSTGRES_PASSWORD:-app}@db:5432/app
+      # Empty → generated on first boot and kept in the database (D-006). Set real values in production.
+      JWT_SECRET: ${JWT_SECRET:-}
+      CURSOR_SECRET: ${CURSOR_SECRET:-}
+      DB_POOL_MAX: ${DB_POOL_MAX:-20}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      RATE_LIMIT_PER_MINUTE: ${RATE_LIMIT_PER_MINUTE:-20000}
+      ORDER_HOLD_SECONDS: ${ORDER_HOLD_SECONDS:-600}
+      WEBHOOK_RETRY_BASE_SECONDS: ${WEBHOOK_RETRY_BASE_SECONDS:-2}
+      WEBHOOK_ALLOWED_HOSTS: ${WEBHOOK_ALLOWED_HOSTS:-}
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test: ['CMD-SHELL', 'wget -qO- http://127.0.0.1:8080/api/health || exit 1']
+      interval: 2s
+      timeout: 3s
+      retries: 30
+      start_period: 5s
+    restart: unless-stopped
+
+volumes:
+  pgdata:

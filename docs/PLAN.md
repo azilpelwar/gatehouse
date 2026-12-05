@@ -18,6 +18,11 @@ speed 10 (only with ≥ 80 % hidden tests). So: core purchase flow early, concur
 - Single error formatter for every error source (D-002); `.strict()` zod schemas helper (D-050); DB-clock helper (D-051);
   `withTransaction` with lock-order helpers (`lockEvent`, `lockTicketTypes(sortedIds)`, ...) and 40P01/40001 retry
   that counts retries (D-049).
+- Built in the scaffold step: error formatter, deferred body parsing, `parseBody`/`parseQuery`, `parseLimit` +
+  signed cursors + `toPage`, `parseId`, `sortedIds`, `withTransaction` (retry counter), `dbNow`, `app_secrets`,
+  `requireAuth` (JWT only). **Deferred to the slice that creates the tables:** session check in `requireAuth`
+  (slice 1), `loadOrgMember`/`requireRole` (slice 2), `lockEvent`/`lockTicketTypes(sortedIds)` and friends (the
+  events/ticket-type slices). Repos must pass `created_at::text` as the cursor `t` (microsecond precision).
 - Tests: health · **exact error key set `{"error":{"code","message"}}`** (deep-equal on keys) for: unknown route 404,
   bad JSON 400, wrong content-type 400, unknown body field 400, 413 body limit, 401 from the JWT plugin, 429 from the
   rate limiter, forced 500 (generic message, no stack) · error responses are `application/json` · pagination util
