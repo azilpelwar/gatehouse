@@ -1,0 +1,172 @@
+/*
+ * Design tokens. Copied to web/src/styles/tokens.css by /scaffold and imported once from web/src/index.css
+ * (after the @tailwind directives). Every colour in the UI comes from these variables, through the
+ * Tailwind preset (bg-ds-card, text-ds-muted, border-ds-border, ...). Rules: harness/rules/design-system.md.
+ *
+ * Contrast: every text/background pair used by the kit meets WCAG AA (4.5:1) in both themes.
+ * Keep it that way if you change a value; axe runs in every e2e spec.
+ */
+
+:root {
+  color-scheme: light;
+
+  /* Surfaces */
+  --ds-canvas: #f7f8fa;          /* page background */
+  --ds-card: #ffffff;            /* cards, panels, header, dialogs */
+  --ds-border: #e2e4e9;          /* hairlines, card edges, inputs */
+  --ds-border-strong: #c9cdd4;   /* input hover, toggle track */
+
+  /* Text */
+  --ds-text: #14161a;            /* headings, values */
+  --ds-text-muted: #5c6270;      /* labels, helper copy, meta */
+
+  /* Accent: the one brand colour. Primary action, active nav, links, focus ring. */
+  --ds-accent: #2563eb;
+  --ds-accent-text: #2563eb;     /* accent used as text (lighter in dark mode for contrast) */
+  --ds-accent-soft: #eff6ff;
+  --ds-accent-soft-strong: #dbeafe;
+  --ds-accent-border: #bfdbfe;
+
+  /* Semantic: the only other saturated colours. Success / positive change, error / negative change. */
+  --ds-success: #047857;
+  --ds-success-soft: #ecfdf5;
+  --ds-success-border: #a7f3d0;
+  --ds-danger: #b91c1c;
+  --ds-danger-soft: #fef2f2;
+  --ds-danger-border: #fecaca;
+
+  /* Shape and layout */
+  --ds-radius-sm: 6px;           /* chips, badges, small wells */
+  --ds-radius: 10px;             /* buttons, inputs */
+  --ds-radius-md: 12px;          /* cards, panels */
+  --ds-radius-lg: 16px;          /* dialogs, large CTA cards */
+  --ds-max: 1180px;              /* content max width */
+}
+
+/* Explicit dark choice (set by the theme toggle on <html data-theme="dark">). */
+[data-theme='dark'] {
+  color-scheme: dark;
+  --ds-canvas: #0f1115;
+  --ds-card: #181b21;
+  --ds-border: #2a2e37;
+  --ds-border-strong: #3d424d;
+  --ds-text: #edeef0;
+  --ds-text-muted: #9a9fa8;
+  --ds-accent-text: #60a5fa;
+  --ds-accent-soft: rgba(37, 99, 235, 0.18);
+  --ds-accent-soft-strong: rgba(37, 99, 235, 0.28);
+  --ds-accent-border: rgba(96, 165, 250, 0.35);
+  --ds-success: #10b981;
+  --ds-success-soft: rgba(16, 185, 129, 0.12);
+  --ds-success-border: rgba(16, 185, 129, 0.3);
+  --ds-danger: #f87171;
+  --ds-danger-soft: rgba(239, 68, 68, 0.15);
+  --ds-danger-border: rgba(239, 68, 68, 0.35);
+}
+
+/* No explicit choice yet: follow the OS. Same values as [data-theme='dark']. */
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme='light']) {
+    color-scheme: dark;
+    --ds-canvas: #0f1115;
+    --ds-card: #181b21;
+    --ds-border: #2a2e37;
+    --ds-border-strong: #3d424d;
+    --ds-text: #edeef0;
+    --ds-text-muted: #9a9fa8;
+    --ds-accent-text: #60a5fa;
+    --ds-accent-soft: rgba(37, 99, 235, 0.18);
+    --ds-accent-soft-strong: rgba(37, 99, 235, 0.28);
+    --ds-accent-border: rgba(96, 165, 250, 0.35);
+    --ds-success: #10b981;
+    --ds-success-soft: rgba(16, 185, 129, 0.12);
+    --ds-success-border: rgba(16, 185, 129, 0.3);
+    --ds-danger: #f87171;
+    --ds-danger-soft: rgba(239, 68, 68, 0.15);
+    --ds-danger-border: rgba(239, 68, 68, 0.35);
+  }
+}
+
+@layer base {
+  * {
+    border-color: var(--ds-border);
+  }
+
+  body {
+    margin: 0;
+    background: var(--ds-canvas);
+    color: var(--ds-text);
+    font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+    font-variant-numeric: tabular-nums;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    transition: background 0.3s ease, color 0.3s ease;
+  }
+
+  /* One focus style everywhere: 2px accent ring offset from the surface. */
+  *:focus-visible {
+    outline: none;
+    box-shadow: 0 0 0 2px var(--ds-canvas), 0 0 0 4px color-mix(in srgb, var(--ds-accent) 45%, transparent);
+  }
+
+  /* Native form controls pick up the tokens (works with @tailwindcss/forms). */
+  input:not([type='checkbox']):not([type='radio']),
+  textarea,
+  select {
+    background-color: var(--ds-canvas);
+    color: var(--ds-text);
+    border-color: var(--ds-border);
+  }
+
+  input::placeholder,
+  textarea::placeholder {
+    color: var(--ds-text-muted);
+  }
+
+  input:-webkit-autofill,
+  input:-webkit-autofill:hover,
+  input:-webkit-autofill:focus {
+    -webkit-text-fill-color: var(--ds-text);
+    caret-color: var(--ds-text);
+    box-shadow: 0 0 0 1000px var(--ds-canvas) inset;
+  }
+
+  code,
+  kbd,
+  pre {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+}
+
+@layer utilities {
+  /* Skeleton shimmer: loading placeholders only, never decoration. */
+  .ds-shimmer {
+    background: linear-gradient(
+      90deg,
+      color-mix(in srgb, var(--ds-border) 40%, transparent) 25%,
+      color-mix(in srgb, var(--ds-border) 75%, transparent) 50%,
+      color-mix(in srgb, var(--ds-border) 40%, transparent) 75%
+    );
+    background-size: 1000px 100%;
+    animation: ds-shimmer 2s infinite;
+  }
+
+  @keyframes ds-shimmer {
+    0% { background-position: -1000px 0; }
+    100% { background-position: 1000px 0; }
+  }
+}
+
+/* Quiet scrollbars. */
+::-webkit-scrollbar { width: 8px; height: 8px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background: var(--ds-border); border-radius: 4px; }
+::-webkit-scrollbar-thumb:hover { background: var(--ds-text-muted); }
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

@@ -1,0 +1,55 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(npm run:*)",
+      "Bash(npm test:*)",
+      "Bash(npm install:*)",
+      "Bash(npm ci:*)",
+      "Bash(npm audit:*)",
+      "Bash(npx tsc:*)",
+      "Bash(npx vitest:*)",
+      "Bash(npx eslint:*)",
+      "Bash(npx prettier:*)",
+      "Bash(npm --prefix web:*)",
+      "Bash(npx --prefix web:*)",
+      "Bash(npx playwright:*)",
+      "Bash(make:*)",
+      "Bash(docker compose:*)",
+      "Bash(docker run:*)",
+      "Bash(git status:*)",
+      "Bash(git diff:*)",
+      "Bash(git log:*)",
+      "Bash(git grep:*)",
+      "Bash(curl:*)",
+      "Bash(./scripts/check.sh:*)",
+      "Bash(./scripts/fresh-clone-check.sh:*)",
+      "Bash(./scripts/sanitize-logs.sh:*)",
+      "Bash(./scripts/export-claude-logs.sh:*)",
+      "Bash(./scripts/export-codex-logs.sh:*)",
+      "Bash(./scripts/spec-scan.sh:*)",
+      "Bash(./redteam/run.sh:*)"
+    ],
+    "deny": [
+      "Bash(git commit:*)",
+      "Bash(git push:*)",
+      "Bash(git add:*)",
+      "Bash(git reset --hard:*)",
+      "Read(./.env)",
+      "Read(./.harness/private-words.txt)",
+      "Edit(./test/human/**)"
+    ]
+  },
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"$CLAUDE_PROJECT_DIR\"/.claude/hooks/stop-check.sh",
+            "timeout": 180
+          }
+        ]
+      }
+    ]
+  }
+}
