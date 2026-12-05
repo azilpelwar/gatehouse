@@ -15,6 +15,8 @@ declare module 'fastify' {
   interface FastifyRequest {
     /** Set by loadTargetMember: the user id in `:userId`, known to be a member of the org. */
     targetUserId?: string;
+    /** Set by recordArrival: a database snapshot taken when a member PATCH/DELETE arrived (D-019). */
+    arrival?: string;
   }
 }
 
@@ -28,6 +30,20 @@ async function loadTargetMember(request: FastifyRequest): Promise<void> {
   request.targetUserId = targetId;
 }
 
+/**
+ * First hook of member PATCH/DELETE, before authentication: records when the request arrived as a database snapshot.
+ * A demotion of the caller that is not visible in it committed after the request arrived, so the request was in
+ * flight during the demotion (D-019, SPEC:150).
+ */
+async function recordArrival(request: FastifyRequest): Promise<void> {
+  request.arrival = await repo.currentSnapshot(pool);
+}
+
+function arrivalOf(request: FastifyRequest): string {
+  if (request.arrival === undefined) throw new Error('recordArrival must run first');
+  return request.arrival;
+}
+
 function pageQuery(request: FastifyRequest, secret: string, scope: string) {
   const q = (request.query ?? {}) as Record<string, unknown>;
   return { limit: parseLimit(q.limit), after: decodeCursor(secret, scope, q.cursor) };
@@ -36,12 +52,18 @@ function pageQuery(request: FastifyRequest, secret: string, scope: string) {
 export async function orgRoutes(app: FastifyInstance) {
   const secret = app.secrets.cursorSecret;
   const member = { onRequest: requireAuth, preHandler: loadOrgMember };
-  // Owner only, by the role read when the request started. The loser of a mutual demotion that overlapped this
-  // request gets 409 last_owner from the service, under the org lock (D-019).
+  // Owner only. A caller demoted by the target after this request arrived lost a mutual demotion: a valid demotion
+  // or removal goes on to the service, which answers 409 last_owner under the org lock (D-019).
   const allowTargetAction = async (request: FastifyRequest) => {
-    service.allowTargetAction(orgMember(request).role);
+    const { orgId, userId, role } = orgMember(request);
+    const demotesOrRemoves =
+      request.method === 'DELETE' || patchMemberBody.safeParse(request.body).data?.role === 'staff';
+    await service.allowTargetAction(orgId, userId, role, request.targetUserId!, arrivalOf(request), demotesOrRemoves);
   };
-  const ownerOnTarget = { onRequest: requireAuth, preHandler: [loadOrgMember, loadTargetMember, allowTargetAction] };
+  const ownerOnTarget = {
+    onRequest: [recordArrival, requireAuth],
+    preHandler: [loadOrgMember, loadTargetMember, allowTargetAction],
+  };
 
   app.post('/orgs', { onRequest: requireAuth }, async (request, reply) => {
     const body = parseBody(request, createOrgBody);
@@ -91,14 +113,14 @@ export async function orgRoutes(app: FastifyInstance) {
 
   app.patch('/orgs/:orgId/members/:userId', ownerOnTarget, async (request) => {
     const body = parseBody(request, patchMemberBody);
-    const { orgId, userId, role } = orgMember(request);
-    return service.changeRole(orgId, userId, role, request.targetUserId!, body.role);
+    const { orgId, userId } = orgMember(request);
+    return service.changeRole(orgId, userId, arrivalOf(request), request.targetUserId!, body.role);
   });
 
   // No body: anything sent is ignored (D-050).
   app.delete('/orgs/:orgId/members/:userId', ownerOnTarget, async (request, reply) => {
-    const { orgId, userId, role } = orgMember(request);
-    await service.removeMember(orgId, userId, role, request.targetUserId!);
+    const { orgId, userId } = orgMember(request);
+    await service.removeMember(orgId, userId, arrivalOf(request), request.targetUserId!);
     return reply.code(204).send();
   });
 }

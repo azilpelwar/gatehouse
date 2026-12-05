@@ -72,74 +72,92 @@ export async function addMember(orgId: string, callerId: string, body: AddMember
 }
 
 /**
- * Pre-lock role check for PATCH/DELETE on a member (D-019). `role` is the caller's role as read when the request
- * started (loadOrgMember). Only an owner passes: a caller who was already demoted when their request started gets
- * 403, even if the one who demoted them is now the last owner.
+ * The loser of a mutual demotion (SPEC:150): the caller is no longer an owner because the target demoted them, and
+ * that demotion committed after this request arrived (`arrival`, D-019). The caller and the target were both owners
+ * with both requests in flight, so the caller's request is the one that lost the race, not a request from a former
+ * owner. A demotion that committed before the request arrived, or one made by anyone else, does not count.
  */
-export function allowTargetAction(role: Role): void {
-  if (role !== 'owner') throw errors.forbidden();
+function lostMutualDemotion(caller: repo.CallerMembership, callerId: string, targetId: string): boolean {
+  return (
+    caller.role !== 'owner' &&
+    caller.role_changed_by === targetId &&
+    callerId !== targetId &&
+    caller.changed_after_arrival
+  );
+}
+
+/**
+ * Pre-lock role check for PATCH/DELETE on a member (D-019), after the caller's membership (404) and the target
+ * (404) were found. `role` is the caller's role as loadOrgMember read it. Owners pass. A non-owner gets 403 unless
+ * they lost a mutual demotion and the request is itself a valid demotion or removal (`demotesOrRemoves`): that one
+ * goes on to the lock, where it gets 409 last_owner if it would leave no owner, else 403.
+ */
+export async function allowTargetAction(
+  orgId: string,
+  callerId: string,
+  role: Role,
+  targetId: string,
+  arrival: string,
+  demotesOrRemoves: boolean,
+): Promise<void> {
+  if (role === 'owner') return;
+  if (demotesOrRemoves) {
+    const caller = await repo.findMembershipAt(pool, orgId, callerId, arrival);
+    if (caller && lostMutualDemotion(caller, callerId, targetId)) return;
+  }
+  throw errors.forbidden();
 }
 
 /**
  * Under the org lock, re-checks in this order (D-019):
  * 1. caller still a member, else 404: someone removed them while they waited (SPEC:67);
  * 2. target still a member, else 404;
- * 3. caller still an owner, else 403, with one exception: the caller was an owner when the request started
- *    (`roleAtStart`), the target demoted them while the request was in flight, and the change would leave the org
- *    without an owner → 409 last_owner. That is two owners demoting each other at once (SPEC:150). A request that
- *    started after the demotion, or a caller demoted by anyone else, gets 403;
+ * 3. caller still an owner, else 403, with one exception: the caller lost a mutual demotion (lostMutualDemotion:
+ *    demoted by the target in a transaction that committed after this request arrived) and the change would leave
+ *    the org without an owner → 409 last_owner (SPEC:150);
  * 4. last owner → 409 last_owner.
  */
 async function lockTarget(
   client: pg.PoolClient,
   orgId: string,
   callerId: string,
-  roleAtStart: Role,
+  arrival: string,
   targetId: string,
   leavesOwnership: boolean,
 ): Promise<repo.Member> {
   if (!(await repo.lockOrg(client, orgId))) throw errors.notFound('Org not found');
-  const caller = await repo.findMembership(client, orgId, callerId);
+  const caller = await repo.findMembershipAt(client, orgId, callerId, arrival);
   if (!caller) throw errors.notFound('Org not found');
   const target = await repo.findMember(client, orgId, targetId);
   if (!target) throw errors.notFound('Member not found');
   const wouldLeaveNoOwner = async () =>
     target.role === 'owner' && leavesOwnership && (await repo.countOwners(client, orgId)) <= 1;
   if (caller.role !== 'owner') {
-    const demotedByTargetInFlight =
-      roleAtStart === 'owner' && caller.role_changed_by === targetId && callerId !== targetId;
-    if (demotedByTargetInFlight && (await wouldLeaveNoOwner())) {
-      throw lastOwner();
-    }
+    if (lostMutualDemotion(caller, callerId, targetId) && (await wouldLeaveNoOwner())) throw lastOwner();
     throw errors.forbidden();
   }
   if (await wouldLeaveNoOwner()) throw lastOwner();
   return target;
 }
 
-/** `roleAtStart`: the caller's role read when the request started, before any lock (loadOrgMember). */
+/** `arrival`: the snapshot taken when the request arrived (repo.currentSnapshot), before any other check. */
 export async function changeRole(
   orgId: string,
   callerId: string,
-  roleAtStart: Role,
+  arrival: string,
   targetId: string,
   role: Role,
 ): Promise<repo.Member> {
   return withTransaction(async (client) => {
-    const target = await lockTarget(client, orgId, callerId, roleAtStart, targetId, role !== 'owner');
+    const target = await lockTarget(client, orgId, callerId, arrival, targetId, role !== 'owner');
     if (target.role !== role) await repo.updateRole(client, orgId, targetId, role, callerId);
     return { user: target.user, role };
   });
 }
 
-export async function removeMember(
-  orgId: string,
-  callerId: string,
-  roleAtStart: Role,
-  targetId: string,
-): Promise<void> {
+export async function removeMember(orgId: string, callerId: string, arrival: string, targetId: string): Promise<void> {
   await withTransaction(async (client) => {
-    await lockTarget(client, orgId, callerId, roleAtStart, targetId, true);
+    await lockTarget(client, orgId, callerId, arrival, targetId, true);
     await repo.deleteMembership(client, orgId, targetId);
   });
 }

@@ -381,9 +381,10 @@ When two owners demote each other at the same moment, one succeeds and the other
 not 403, even though it has just been demoted by that other owner. A caller demoted in any other way while their
 request waited (by themselves or a third owner) gets `403`; one *removed* while waiting gets `404` (SPEC:67), so two
 owners removing each other at once give one `204` and one `404` (D-019).
-The `409` applies only to a request already in flight when the demotion committed, meaning its access check still
-saw the caller as an owner. A request that starts after the demotion gets `403 forbidden`, even against the sole
-owner who demoted the caller. A rejected request changes no membership.
+The `409` applies when the server received the loser's request before the winner's demotion committed. That holds
+even if the loser's own role check runs after the commit. A request received after the demotion committed gets
+`403 forbidden`, even against the sole owner who demoted the caller. So does a request from the demoted owner that is
+not a demotion or removal, such as `{"role":"owner"}`. A rejected request changes no membership (D-019).
 
 ---
 

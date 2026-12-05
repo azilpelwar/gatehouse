@@ -180,14 +180,30 @@ mentions CLAUDE.md as an allowed harness file), webhook features (lines 45–46,
   answer is 409 `last_owner`. That is two owners demoting each other at once, where SPEC:150 wants the loser to get
   409. To tell this apart, `memberships.role_changed_by` (migration 007) records who last changed each role. A
   caller demoted by anyone else (themselves in a separate request, or a third owner) gets 403.
-  Revised again (2026-12-05): the exception also requires the request to have been **in flight** when the demotion
-  committed. "In flight" means its access check (`loadOrgMember`, before any lock) read the caller as an owner. That
-  role is passed to the service as `roleAtStart`. A request whose access check already sees the caller as staff
-  started after the demotion and gets 403 (pre-lock), even against the sole owner who demoted them. When two
-  free-running clients race, the loser therefore gets 409 or 403, depending on whether its access check ran before
-  the winner's commit. Either way the rejected request changes nothing and exactly one owner remains. A caller removed
-  while waiting gets 404, so two owners removing each other at once give 204 + 404. Tests hold the org lock from
-  a test transaction so each race outcome is deterministic.
+  Revised again (2026-12-05, redteam): "in flight" is decided by **when the request arrived**, not by when its role
+  lookup ran. A free-running race showed the old rule (the role read by `loadOrgMember`) gave the loser 403 in about
+  1 race in 30, when its lookup happened to run just after the winner's commit, against SPEC:150.
+  - Arrival: the first hook of member PATCH/DELETE (`recordArrival`, before authentication, as soon as the headers
+    are in) stores `pg_current_snapshot()`.
+  - Each role change writes `role_changed_xact = pg_current_xact_id()` (migration 016) next to `role_changed_by`.
+  - The caller **lost a mutual demotion** when they are no longer an owner, the target demoted them, and that
+    transaction is not visible in the arrival snapshot (`pg_visible_in_snapshot`): it was still running, or had not
+    started, when the request arrived. Postgres commit order decides, so there is no clock skew and no timing window.
+  - Pre-lock (403 step): a non-owner passes only if they lost a mutual demotion **and** the request is a valid
+    demotion or removal (DELETE, or a PATCH body that parses with `role: "staff"`). Anything else is 403, before
+    400 as SPEC:69 orders. Under the org lock the same test plus "would leave no owner" gives 409 `last_owner`;
+    otherwise 403.
+  - A demotion that committed **before** the request arrived gives 403 `forbidden`, even against the sole owner who
+    demoted the caller (SPEC:119). So does a demotion by anyone else. Rows whose role has not changed since migration
+    016 (`role_changed_xact` NULL) count as changed before.
+  - Two owners whose demotions of each other both arrived before either committed: exactly one 200 and one 409, and
+    exactly one owner remains. The rejected request changes nothing. 401 (token) and 404 (caller or target not a
+    member) still come first. A caller removed while waiting gets 404, so two owners removing each other at once give
+    204 + 404.
+  - Tests (`test/orgs.test.ts`) fix each timeline with a test-only `x-test-gate` hook that holds a request after
+    arrival and before its role lookup, plus the held org lock. The red-team probe guarantees overlap over plain HTTP
+    by sending both requests' headers, waiting 500 ms, then both bodies, and asserts 200 + 409 strictly.
+  - Cost: one extra `SELECT pg_current_snapshot()` per member PATCH/DELETE.
 - `POST .../members` looks the user up by email only if the body is a valid email (else 400, as on register), and
   creates the membership with `INSERT ... ON CONFLICT DO NOTHING`, so parallel adds of one user give one 201 and
   409 `already_member` for the rest.

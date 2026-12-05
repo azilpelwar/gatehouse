@@ -17,7 +17,46 @@ import {
   uuid,
   PASSWORD,
   req,
+  BASE,
 } from '../lib.mjs';
+import http from 'node:http';
+
+/**
+ * Sends a JSON request in two steps: headers now, body when `sendBody()` is called. The server records a member
+ * request's arrival when its headers come in, but cannot act on it before the body. Returns
+ * `{ sendBody, done }`; `done` resolves to `{ status, json }`.
+ */
+function splitRequest(method, path, token, body) {
+  const payload = Buffer.from(JSON.stringify(body));
+  const url = new URL(BASE + path);
+  const r = http.request(url, {
+    method,
+    headers: {
+      'content-type': 'application/json',
+      'content-length': payload.length,
+      authorization: `Bearer ${token}`,
+    },
+  });
+  const done = new Promise((resolve, reject) => {
+    r.on('response', (res) => {
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('end', () => {
+        const text = Buffer.concat(chunks).toString('utf8');
+        let json;
+        try {
+          json = JSON.parse(text);
+        } catch {
+          json = undefined;
+        }
+        resolve({ status: res.statusCode, json });
+      });
+    });
+    r.on('error', reject);
+  });
+  r.flushHeaders();
+  return { sendBody: () => r.end(payload), done };
+}
 
 export async function contractProbes(fx) {
   const { ownerA } = fx;
@@ -696,14 +735,36 @@ export async function orgProbes(fx) {
   );
   const o2 = await register('o2');
   await addMember(solo.token, soloOrg.id, o2.email, 'owner');
-  const [r1, r2] = await Promise.all([
-    patch(`/api/orgs/${soloOrg.id}/members/${o2.user.id}`, { role: 'staff' }, { token: solo.token }),
-    patch(`/api/orgs/${soloOrg.id}/members/${solo.user.id}`, { role: 'staff' }, { token: o2.token }),
-  ]);
+  // Guaranteed overlap: both requests' headers reach the server (each records its arrival) before either body is
+  // sent, so neither demotion can commit before both requests have arrived.
+  const s1 = splitRequest('PATCH', `/api/orgs/${soloOrg.id}/members/${o2.user.id}`, solo.token, { role: 'staff' });
+  const s2 = splitRequest('PATCH', `/api/orgs/${soloOrg.id}/members/${solo.user.id}`, o2.token, { role: 'staff' });
+  await new Promise((r) => setTimeout(r, 500));
+  s1.sendBody();
+  s2.sendBody();
+  const [r1, r2] = await Promise.all([s1.done, s2.done]);
   const codes = [r1, r2].map((r) => `${r.status} ${r.json?.error?.code ?? 'ok'}`).sort();
   expectEq(codes, ['200 ok', '409 last_owner'], 'two owners demote each other at once', 'SPEC.md:150');
   const after = await get(`/api/orgs/${soloOrg.id}/members`, { token: solo.token }).then((r) =>
     r.status === 200 ? r : get(`/api/orgs/${soloOrg.id}/members`, { token: o2.token }),
   );
   expectEq(after.json?.items?.filter((m) => m.role === 'owner').length, 1, 'exactly one owner remains', 'SPEC.md:150');
+  // After the demotion committed, the demoted owner's new request against the sole owner is 403 (SPEC:61, 119).
+  const winnerIsSolo = r1.status === 200;
+  const [loser, sole] = winnerIsSolo ? [o2, solo] : [solo, o2];
+  for (const [label, res] of [
+    [
+      'PATCH',
+      await patch(`/api/orgs/${soloOrg.id}/members/${sole.user.id}`, { role: 'staff' }, { token: loser.token }),
+    ],
+    ['DELETE', await del(`/api/orgs/${soloOrg.id}/members/${sole.user.id}`, { token: loser.token })],
+  ]) {
+    expectStatus(
+      res,
+      403,
+      'forbidden',
+      `former owner ${label}s the sole owner after the demotion committed`,
+      'SPEC.md:119',
+    );
+  }
 }

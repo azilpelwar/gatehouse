@@ -72,14 +72,34 @@ export async function lockMembershipShare(db: Db, orgId: string, userId: string)
 }
 
 /** The caller's membership as the lock re-check needs it: role, and who last changed that role. */
-export async function findMembership(
+/**
+ * A database snapshot taken when a request arrives, as text (`xmin:xmax:xip,...`). Later compared with
+ * `role_changed_xact` to tell whether a role change committed before or after the request arrived (D-019).
+ */
+export async function currentSnapshot(db: Db): Promise<string> {
+  const { rows } = await db.query<{ s: string }>('SELECT pg_current_snapshot()::text AS s');
+  return rows[0]!.s;
+}
+
+export type CallerMembership = { role: Role; role_changed_by: string | null; changed_after_arrival: boolean };
+
+/**
+ * The caller's role, who last changed it, and whether that change committed after `arrival` (a snapshot from
+ * currentSnapshot): true when the changing transaction was still running or had not started when the request
+ * arrived. A role never changed since migration 016 counts as changed before.
+ */
+export async function findMembershipAt(
   db: Db,
   orgId: string,
   userId: string,
-): Promise<{ role: Role; role_changed_by: string | null } | undefined> {
-  const { rows } = await db.query<{ role: Role; role_changed_by: string | null }>(
-    'SELECT role, role_changed_by FROM memberships WHERE org_id = $1 AND user_id = $2',
-    [orgId, userId],
+  arrival: string,
+): Promise<CallerMembership | undefined> {
+  const { rows } = await db.query<CallerMembership>(
+    `SELECT role, role_changed_by,
+            (role_changed_xact IS NOT NULL
+             AND NOT pg_visible_in_snapshot(role_changed_xact, $3::pg_snapshot)) AS changed_after_arrival
+       FROM memberships WHERE org_id = $1 AND user_id = $2`,
+    [orgId, userId, arrival],
   );
   return rows[0];
 }
@@ -114,12 +134,11 @@ export async function insertMembership(db: Db, orgId: string, userId: string, ro
 
 /** `changedBy` is the caller making the change; recorded for the lock re-check in PATCH/DELETE (D-019). */
 export async function updateRole(db: Db, orgId: string, userId: string, role: Role, changedBy: string): Promise<void> {
-  await db.query('UPDATE memberships SET role = $3, role_changed_by = $4 WHERE org_id = $1 AND user_id = $2', [
-    orgId,
-    userId,
-    role,
-    changedBy,
-  ]);
+  await db.query(
+    `UPDATE memberships SET role = $3, role_changed_by = $4, role_changed_xact = pg_current_xact_id()
+      WHERE org_id = $1 AND user_id = $2`,
+    [orgId, userId, role, changedBy],
+  );
 }
 
 export async function deleteMembership(db: Db, orgId: string, userId: string): Promise<void> {

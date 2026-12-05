@@ -84,7 +84,8 @@ and after `ORDER_HOLD_SECONDS`).
 
 | Probe | Expected (SPEC line) | Before | After |
 |---|---|---|---|
-| Two owners demote each other at the same moment, over HTTP, 30 repeats | one 200, one 409 `last_owner` (SPEC:150) | 29 × `200 + 409`, 1 × `200 + 403` | **not changed, see open item 1** |
+| Two owners demote each other; both requests arrive before either commits | one 200, one 409 `last_owner` (SPEC:150) | 29 × `200 + 409`, 1 × `200 + 403` in 30 free-running races | 200 + 409 every time. The loser is decided by arrival snapshot against the winner's transaction (migration 016, D-019). Probe sends both headers first, so overlap is guaranteed. Regression tests in `test/orgs.test.ts` hold the loser's role lookup until after the winner commits. |
+| Former owner PATCHes or DELETEs the sole owner who demoted them, after that demotion committed | 403 `forbidden` (SPEC:119) | 403 | 403; memberships unchanged |
 | Webhook retry while another receiver hangs for the 5 s timeout, `WEBHOOK_RETRY_BASE_SECONDS=1` | second attempt about 1 s after the first (SPEC:334) | 5.22 s: the worker awaited the whole batch before polling again | 1.0 s; `test/webhooks.test.ts` "a receiver that hangs does not delay other webhooks" fails on the old worker (435 ms gap with a 100 ms base vs expected ~100 ms) and passes on the new one (D-060) |
 | Everything else above (691 probes) | per SPEC line printed by the script | pass | pass |
 
@@ -95,13 +96,9 @@ own `statusCode` warn lines.
 
 ### Open items for the reviewer
 
-1. **Mutual demotion over HTTP is 409 in 29 of 30 races and 403 in 1.** SPEC:150 asks for 409 "also when two owners
-   demote each other at the same moment". Two sessions fixed this differently on 2026-12-05: this run first made the
-   pre-lock role check let through a caller who was demoted by the target and whose change would leave no owner
-   (12/12 gave 409), which a parallel session then replaced with the `roleAtStart` rule now in D-019 (a request whose
-   access check already saw the caller as staff gets 403). Either way exactly one owner remains and the loser changes
-   nothing. The probe stays strict on SPEC:150 and will fail about 3 % of runs under the current code. Decide: keep
-   D-019 as written and relax the probe to accept 403 for the loser, or restore the pre-lock exception.
+1. **Mutual demotion: fixed.** The loser is now decided by when its request arrived (a Postgres snapshot taken in
+   the first hook), compared with the transaction that demoted it. It is no longer decided by when its role lookup
+   ran. A request that arrives after the demotion committed still gets 403 (SPEC:119). See D-019.
 2. **Login lockout boundary.** SPEC:147 says "more than 10 failed logins". The app returns 429 on the request after
    the 10th failure even with the right password, so the 11th request is rejected rather than the 11th failure
    (D-015). Reported as INFO, not FAIL.

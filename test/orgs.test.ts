@@ -7,9 +7,33 @@ import { resetDb } from './helpers/db.js';
 
 let app: FastifyInstance;
 
+/**
+ * Test-only gates: a request sent with header `x-test-gate: <name>` stops after its onRequest hooks (arrival recorded,
+ * token checked) and before its route preHandlers (the caller's role lookup), until the test releases it. Lets a test
+ * fix the order in which the server receives requests, looks up roles and commits (D-019).
+ */
+type Gate = { arrived: Promise<void>; release: () => void };
+const gateWaiters = new Map<string, { arrive: () => void; released: Promise<void> }>();
+function gate(name: string): Gate {
+  let arrive!: () => void;
+  let release!: () => void;
+  const arrived = new Promise<void>((r) => (arrive = r));
+  const released = new Promise<void>((r) => (release = r));
+  gateWaiters.set(name, { arrive, released });
+  return { arrived, release };
+}
+
 beforeAll(async () => {
   await resetDb();
   app = await createTestApp();
+  app.addHook('preHandler', async (request) => {
+    const name = request.headers['x-test-gate'];
+    const waiter = typeof name === 'string' ? gateWaiters.get(name) : undefined;
+    if (!waiter) return;
+    gateWaiters.delete(name as string);
+    waiter.arrive();
+    await waiter.released;
+  });
   await app.ready();
 });
 
@@ -89,6 +113,14 @@ const removeMember = (orgId: string, userId: string, token?: string) =>
     method: 'DELETE',
     url: `/api/orgs/${orgId}/members/${userId}`,
     headers: token ? authHeader(token) : {},
+  });
+/** A member PATCH (demote to staff) or DELETE that stops at `gateName` until released (see gate). */
+const gatedAction = (action: 'patch' | 'delete', orgId: string, userId: string, token: string, gateName: string) =>
+  app.inject({
+    method: action === 'patch' ? 'PATCH' : 'DELETE',
+    url: `/api/orgs/${orgId}/members/${userId}`,
+    headers: { ...authHeader(token), 'x-test-gate': gateName },
+    ...(action === 'patch' ? { payload: { role: 'staff' } } : {}),
   });
 
 /** An org with an owner, a staff member and an outsider (registered, not a member). */
@@ -744,7 +776,8 @@ describe('PATCH /api/orgs/{orgId}/members/{userId}', () => {
       // waits, A's demotion of B commits (written here exactly as changeRole writes it, under the same lock).
       const lock = await holdOrgLock(org.id);
       await lock.client.query(
-        "UPDATE memberships SET role = 'staff', role_changed_by = $3 WHERE org_id = $1 AND user_id = $2",
+        `UPDATE memberships SET role = 'staff', role_changed_by = $3, role_changed_xact = pg_current_xact_id()
+          WHERE org_id = $1 AND user_id = $2`,
         [org.id, b.user.id, a.user.id],
       );
       const pending =
@@ -761,6 +794,82 @@ describe('PATCH /api/orgs/{orgId}/members/{userId}', () => {
       expect(await ownerCount(org.id)).toBe(1);
     }
     expect(transactionRetryCount()).toBe(retriesBefore);
+  });
+
+  it("both demotions in flight, the loser's role lookup delayed until after the winner commits → 200 + 409 last_owner (SPEC:150)", async () => {
+    let n = 0;
+    for (const action of ['patch', 'delete'] as const) {
+      const { a, b, org } = await twoOwners();
+      // Timeline: the server receives B's request (B acts on A) and then A's (A demotes B); both are held before their
+      // role lookups, so neither demotion has committed. A's is released and commits. Only then does B's request look
+      // up B's role, and it finds B already demoted to staff.
+      const gB = gate(`b-${++n}`);
+      const gA = gate(`a-${n}`);
+      const loser = gatedAction(action, org.id, a.user.id, b.token, `b-${n}`);
+      await gB.arrived;
+      const winner = gatedAction('patch', org.id, b.user.id, a.token, `a-${n}`);
+      await gA.arrived;
+      gA.release();
+      const w = await winner;
+      expect(w.statusCode, w.body).toBe(200);
+      const afterWinner = await memberships(org.id);
+      expect(afterWinner).toContainEqual({ user_id: b.user.id, role: 'staff', role_changed_by: a.user.id });
+      gB.release();
+      expectError(await loser, 409, 'last_owner');
+      // The rejected request changed nothing: exactly one owner, A.
+      expect(await memberships(org.id)).toEqual(afterWinner);
+      expect(await ownerCount(org.id)).toBe(1);
+    }
+  });
+
+  it('a request that arrives after the demotion committed → 403, even when its role lookup is delayed', async () => {
+    let n = 0;
+    for (const action of ['patch', 'delete'] as const) {
+      const { a, b, org } = await twoOwners();
+      // Timeline: A's demotion of B commits and A gets 200. Then the server receives B's request against A, now the
+      // sole owner who demoted B. B's request is held before its role lookup, then released.
+      expect((await patchMember(org.id, b.user.id, a.token, { role: 'staff' })).statusCode).toBe(200);
+      const before = await memberships(org.id);
+      const gB = gate(`late-${action}-${++n}`);
+      const late = gatedAction(action, org.id, a.user.id, b.token, `late-${action}-${n}`);
+      await gB.arrived;
+      gB.release();
+      expectError(await late, 403, 'forbidden');
+      expect(await memberships(org.id)).toEqual(before);
+      expect(await ownerCount(org.id)).toBe(1);
+    }
+  });
+
+  it('during an overlapping demotion, 401 and 404 still come first and a request that demotes nobody gets 403', async () => {
+    const { a, b, org } = await twoOwners();
+    const c = await createUser(app); // not a member
+    const send = (gateName: string, target: string, payload: unknown, token?: string) =>
+      app.inject({
+        method: 'PATCH',
+        url: `/api/orgs/${org.id}/members/${target}`,
+        headers: { ...(token ? authHeader(token) : {}), 'x-test-gate': gateName },
+        payload: payload as object,
+      });
+    // B's three requests arrive and are held; then A's demotion of B commits; then they are released.
+    const gates = [gate('p-owner'), gate('p-nonmember'), gate('p-bad')];
+    const promoteBack = send('p-owner', a.user.id, { role: 'owner' }, b.token); // demotes nobody
+    const nonMember = send('p-nonmember', c.user.id, { role: 'staff' }, b.token);
+    const badBody = send('p-bad', a.user.id, { role: 'staff', extra: 1 }, b.token);
+    await Promise.all(gates.map((g) => g.arrived));
+    const gA = gate('p-winner');
+    const winner = gatedAction('patch', org.id, b.user.id, a.token, 'p-winner');
+    await gA.arrived;
+    gA.release();
+    expect((await winner).statusCode).toBe(200);
+    const afterWinner = await memberships(org.id);
+    gates.forEach((g) => g.release());
+    expectError(await promoteBack, 403, 'forbidden');
+    expectError(await nonMember, 404, 'not_found');
+    expectError(await badBody, 403, 'forbidden'); // 403 before 400: not a valid demotion, so no 409 exception
+    // No token: 401 before anything (rejected in onRequest, before any gate).
+    expectError(await send('p-none', a.user.id, { role: 'staff' }), 401, 'unauthenticated');
+    expect(await memberships(org.id)).toEqual(afterWinner);
+    expect(await ownerCount(org.id)).toBe(1);
   });
 
   it('a demoted owner acting on anyone but the sole owner who demoted them → 403', async () => {
@@ -835,7 +944,8 @@ describe('PATCH /api/orgs/{orgId}/members/{userId}', () => {
         }
         const lock = await holdOrgLock(org.id);
         await lock.client.query(
-          "UPDATE memberships SET role = 'staff', role_changed_by = $3 WHERE org_id = $1 AND user_id = $2",
+          `UPDATE memberships SET role = 'staff', role_changed_by = $3, role_changed_xact = pg_current_xact_id()
+          WHERE org_id = $1 AND user_id = $2`,
           [org.id, a.user.id, changer],
         );
         const pending =
