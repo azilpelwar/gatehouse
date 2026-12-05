@@ -984,6 +984,106 @@ describe('inline expiry counts the demand already waiting (D-077; sweeper off, h
   });
 });
 
+describe('waitlist demand that grows while inline expiry waits for the type lock (D-079; sweeper off, hold 1 s)', () => {
+  /** Quantity 3, held by three overdue one-unit orders, nobody waiting yet. */
+  async function threeOverdueNobodyWaiting() {
+    const { event, tt } = await pubEvent(shop, [{ quantity: 3, price_cents: 2500 }]);
+    const [h1, h2, h3, w1, w2, actor] = await people(6);
+    const held: Order[] = [];
+    for (const h of [h1!, h2!, h3!]) held.push((await placed(h.token, event.id, [line(tt, 1)], noSweepApp)).order);
+    for (const o of held) await waitUntilOverdue(o.id);
+    expect(await counts(tt.id)).toEqual({ held_count: 3, sold_count: 0 });
+    return { event, tt, held, w1: w1!, w2: w2!, actor: actor! };
+  }
+
+  /** Waits until some backend is queued on a row lock. */
+  async function waitForRowLockWaiter() {
+    for (let i = 0; i < 300; i++) {
+      const { rows } = await pool.query<{ n: number }>(
+        "SELECT count(*)::int AS n FROM pg_locks WHERE NOT granted AND locktype IN ('transactionid', 'tuple')",
+      );
+      if (rows[0]!.n > 0) return;
+      await sleep(10);
+    }
+    throw new Error('the request never queued on the ticket type lock');
+  }
+
+  /**
+   * Holds the type's row lock (L3) in a test transaction, starts `act` (which discovers overdue holds without locks,
+   * seeing nobody waiting, then queues on L3), adds the waiters while it waits (as joins committed in that window
+   * would, under the same lock), then releases the lock.
+   */
+  async function demandArrivesDuringLockWait<T>(ttId: string, waiters: Person[], act: () => Promise<T>): Promise<T> {
+    const holder = await pool.connect();
+    let open = true;
+    try {
+      await holder.query('BEGIN');
+      await holder.query('SELECT 1 FROM ticket_types WHERE id = $1 FOR UPDATE', [ttId]);
+      const pending = act();
+      await waitForRowLockWaiter();
+      for (const w of waiters) {
+        await holder.query('INSERT INTO waitlist_entries (ticket_type_id, user_id) VALUES ($1, $2)', [ttId, w.id]);
+      }
+      await holder.query('COMMIT');
+      open = false;
+      return await pending;
+    } finally {
+      if (open) await holder.query('ROLLBACK').catch(() => {});
+      holder.release();
+    }
+  }
+
+  /** Users promoted on this type, in the order the promotions were written. */
+  async function promotedUsers(ttId: string): Promise<string[]> {
+    const { rows } = await pool.query<{ user_id: string }>(
+      `SELECT body::jsonb #>> '{data,order,user_id}' AS user_id FROM webhook_events
+        WHERE type = 'waitlist.promoted' AND (body::jsonb #>> '{data,order,items,0,ticket_type_id}') = $1
+        ORDER BY created_at, id`,
+      [ttId],
+    );
+    return rows.map((r) => r.user_id);
+  }
+
+  it('a buyer is not falsely sold out: both new waiters are promoted in order and the buyer gets the third unit', async () => {
+    const f = await threeOverdueNobodyWaiting();
+    const retriesBefore = transactionRetryCount();
+    const res = await demandArrivesDuringLockWait(f.tt.id, [f.w1, f.w2], () =>
+      order(f.actor.token, f.event.id, [line(f.tt, 1)], noSweepApp),
+    );
+    expect(res.statusCode, res.body).toBe(201);
+    expect(res.json().order).toMatchObject({ status: 'pending', total_cents: 2500 });
+    expect(transactionRetryCount()).toBe(retriesBefore);
+
+    for (const o of f.held) expect(await orderStatus(o.id)).toBe('expired');
+    expect(await promotedUsers(f.tt.id)).toEqual([f.w1.id, f.w2.id]); // FIFO by seq
+    await expectPromoted(f.w1, f.event, f.tt, 2500, 1);
+    await expectPromoted(f.w2, f.event, f.tt, 2500, 1);
+    // Three live holds (w1, w2, the buyer): held 3, sold 0, remaining 0.
+    expect(await counts(f.tt.id)).toEqual({ held_count: 3, sold_count: 0 });
+    expect(await remaining(f.event.id, f.tt.id)).toBe(0);
+  });
+
+  it('a new join is not admitted while an expired unit is free: 409 not_sold_out after both waiters are promoted', async () => {
+    const f = await threeOverdueNobodyWaiting();
+    const retriesBefore = transactionRetryCount();
+    const res = await demandArrivesDuringLockWait(f.tt.id, [f.w1, f.w2], () =>
+      join(f.actor.token, f.event.id, f.tt.id, noSweepApp),
+    );
+    expectError(res, 409, 'not_sold_out');
+    expect(transactionRetryCount()).toBe(retriesBefore);
+
+    for (const o of f.held) expect(await orderStatus(o.id)).toBe('expired');
+    expect(await promotedUsers(f.tt.id)).toEqual([f.w1.id, f.w2.id]);
+    await expectPromoted(f.w1, f.event, f.tt, 2500, 1);
+    await expectPromoted(f.w2, f.event, f.tt, 2500, 1);
+    // Two promoted holds and one free unit: held 2, sold 0, remaining 1; the joiner is neither listed nor holding.
+    expect(await counts(f.tt.id)).toEqual({ held_count: 2, sold_count: 0 });
+    expect(await remaining(f.event.id, f.tt.id)).toBe(1);
+    await expectNotOnList(f.actor, f.event.id, f.tt.id);
+    await expectNoOrder(f.actor, f.event.id);
+  });
+});
+
 describe('promotion on inline expiry (sweeper off, hold 1 s)', () => {
   it('a waitlist join on the type first expires the overdue order and promotes the head of the list', async () => {
     const { event, tt, held } = await soldOut({ on: noSweepApp });
