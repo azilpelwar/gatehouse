@@ -9,3 +9,6 @@ coverage/
 .claude/settings.local.json
 playwright-report/
 test-results/
+
+# Raw agent transcripts: kept local until /ship step 5 publishes them
+chat-logs/raw/

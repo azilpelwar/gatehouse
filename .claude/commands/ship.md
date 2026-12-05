@@ -12,8 +12,10 @@ Pre-release checklist. Stop and report at the first failure.
 3. Secrets: `git grep -nIiE "(sk-|ghp_|AKIA|BEGIN .*PRIVATE KEY)"` returns nothing.
 3b. Red team: `docs/REDTEAM.md` is newer than the last code change and `make redteam` passes. If not, run `/redteam` first.
 4. Docs: README quick start works when followed literally. `/docs` was run after the last code change.
-5. Chat logs (only if this project publishes them): run `./scripts/export-claude-logs.sh` (and/or
-   `export-codex-logs.sh`), then `make sanitize` and review its report.
+5. Chat logs: raw transcripts are saved to `chat-logs/raw/` before every `/clear` (SessionEnd hook,
+   `.claude/hooks/save-chat.sh`) and stay gitignored until now. Run `./scripts/export-claude-logs.sh --raw` to
+   catch the current session too, then `make sanitize` and review its report. Then delete the
+   `chat-logs/raw/` line (and its comment) from `.gitignore` so the human's final commit includes them.
 Start the reply with the review flag at 🔴 REVIEW CAREFULLY: the pass/fail of each item above, docs/REDTEAM.md
    accepted risks, and the README quick start (try it yourself).
 6. Do not commit or push. If `git status` is not clean, list the uncommitted files, give a suggested
