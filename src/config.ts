@@ -18,6 +18,10 @@ const envSchema = z.object({
   LOG_LEVEL: z.enum(['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent']).default('info'),
   // Per-IP backstop against floods only (D-012). Login lockout is per email and DB-backed.
   RATE_LIMIT_PER_MINUTE: z.coerce.number().int().min(1).default(20_000),
+  // SPEC:147: more than 10 failed logins for one email within this window → 429 (D-015). Lowered only in tests.
+  LOGIN_FAILURE_WINDOW_SECONDS: z.coerce.number().int().min(1).max(3600).default(60),
+  // Password hashes allowed to wait for a worker before register/login answer 429 (D-057). ~6 ms each at 4 workers.
+  PASSWORD_WORK_QUEUE_MAX: z.coerce.number().int().min(1).max(1000).default(256),
   // SPEC runtime contract.
   ORDER_HOLD_SECONDS: z.coerce.number().int().min(1).default(600),
   WEBHOOK_RETRY_BASE_SECONDS: z.coerce.number().min(0).default(2),
@@ -40,6 +44,10 @@ export type Config = {
   dbPoolMax: number;
   logLevel: z.infer<typeof envSchema>['LOG_LEVEL'];
   rateLimitPerMinute: number;
+  loginFailureWindowSeconds: number;
+  passwordWorkQueueMax: number;
+  /** Not an env var: how long a login waits for in-flight attempts of its email before 429 busy (D-015). */
+  loginAdmissionTimeoutMs: number;
   orderHoldSeconds: number;
   webhookRetryBaseSeconds: number;
   webhookAllowedHosts: string[];
@@ -60,6 +68,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     dbPoolMax: e.DB_POOL_MAX,
     logLevel: e.LOG_LEVEL,
     rateLimitPerMinute: e.RATE_LIMIT_PER_MINUTE,
+    loginFailureWindowSeconds: e.LOGIN_FAILURE_WINDOW_SECONDS,
+    passwordWorkQueueMax: e.PASSWORD_WORK_QUEUE_MAX,
+    loginAdmissionTimeoutMs: 5_000,
     orderHoldSeconds: e.ORDER_HOLD_SECONDS,
     webhookRetryBaseSeconds: e.WEBHOOK_RETRY_BASE_SECONDS,
     webhookAllowedHosts: e.WEBHOOK_ALLOWED_HOSTS,

@@ -8,6 +8,7 @@ import { config as defaultConfig, type Config } from './config.js';
 import { pool } from './db/pool.js';
 import { loadSecrets, type Secrets } from './db/secrets.js';
 import { errors } from './lib/errors.js';
+import { authRoutes } from './modules/auth/routes.js';
 import { healthRoutes } from './modules/health/routes.js';
 import { auth } from './plugins/auth.js';
 import { bodyParser } from './plugins/body-parser.js';
@@ -23,7 +24,12 @@ declare module 'fastify' {
   }
 }
 
-export type BuildAppOptions = { config?: Partial<Config>; secrets?: Secrets };
+export type BuildAppOptions = {
+  config?: Partial<Config>;
+  secrets?: Secrets;
+  /** Tests only: capture log output to check that no secret is ever logged. */
+  logStream?: NodeJS.WritableStream;
+};
 
 /** Builds the app with all plugins and routes. Does not listen: tests use app.inject(). */
 export async function buildApp(opts: BuildAppOptions = {}): Promise<FastifyInstance> {
@@ -46,6 +52,7 @@ export async function buildApp(opts: BuildAppOptions = {}): Promise<FastifyInsta
         ],
         censor: '[redacted]',
       },
+      ...(opts.logStream ? { stream: opts.logStream } : {}),
     },
     bodyLimit: JSON_BODY_LIMIT,
     genReqId: () => randomUUID(),
@@ -82,6 +89,7 @@ export async function buildApp(opts: BuildAppOptions = {}): Promise<FastifyInsta
   await app.register(
     async (api) => {
       await api.register(healthRoutes);
+      await api.register(authRoutes);
     },
     { prefix: '/api' },
   );

@@ -8,6 +8,7 @@ import { parseId } from '../src/lib/ids.js';
 import { parseBody } from '../src/lib/validate.js';
 import { requireAuth } from '../src/plugins/auth.js';
 import { authHeader, createTestApp } from './helpers/app.js';
+import { createUser } from './helpers/auth.js';
 
 let app: FastifyInstance;
 
@@ -207,11 +208,20 @@ describe('error shape: exactly {"error": {"code", "message"}} from every source 
 describe('401 from the JWT plugin', () => {
   const claims = () => ({ sub: randomUUID(), jti: randomUUID() });
 
-  it('accepts a token the app signed', async () => {
-    const c = claims();
-    const res = await app.inject({ method: 'GET', url: '/api/__test/protected', headers: authHeader(app.jwt.sign(c)) });
+  it('accepts a token the app issued for a live session', async () => {
+    const { user, token } = await createUser(app);
+    const res = await app.inject({ method: 'GET', url: '/api/__test/protected', headers: authHeader(token) });
     expect(res.statusCode).toBe(200);
-    expect(res.json()).toEqual({ sub: c.sub });
+    expect(res.json()).toEqual({ sub: user.id });
+  });
+
+  it('rejects a validly signed token with no session behind it (D-005)', async () => {
+    const res = await app.inject({
+      method: 'GET',
+      url: '/api/__test/protected',
+      headers: authHeader(app.jwt.sign(claims())),
+    });
+    expectErrorShape(res, 401, 'unauthenticated');
   });
 
   it('no Authorization header → 401 unauthenticated', async () => {

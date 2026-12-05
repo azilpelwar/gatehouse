@@ -147,21 +147,29 @@ Response: `{"items": [...], "next_cursor": "<string>" | null}`. Items are ordere
 | `password` | string | 10–1,024 characters (inclusive) |
 | `name` | string | 1–200 chars after trim |
 
+Email and name are trimmed and stored as sent (D-013). Strings containing U+0000, emails longer than 254 characters
+once lowercased, and passwords with unpaired UTF-16 surrogates are rejected with 400 (D-056).
+
 - `201 {"user": {user}, "token": "<jwt>"}`
 - `400 validation_error` · `409 email_taken` (any casing of an existing email)
 
 ### `POST /api/auth/login` — no auth
-Body `email`, `password` (strings, required).
+Body `email` (string, 1–254 chars after trim), `password` (string, ≤ 1,024 chars). Any other value of the right type
+is an ordinary failed login (401), not a 400.
 - `200 {"user": {user}, "token": "<jwt>"}`
 - `400 validation_error` (missing/wrong type)
 - `401 unauthenticated` — same message (`"Invalid email or password"`) for unknown email and wrong password
 - `429 rate_limited` — once **10** failed logins for that email (case-insensitive) occurred in the last 60 s, every
   further attempt for that email returns 429, even with the right password, until the oldest of those failures is
-  60 s old. 429 responses are not themselves counted as failures (D-015).
-- Concurrency: attempts for the same email are serialised (per-email transaction advisory lock held across the
-  count, the password check and the failure insert). So with N parallel wrong-password attempts on a fresh email,
-  exactly `min(N, 10)` get 401 and the rest get 429. A right-password attempt racing them gets 200 only if fewer
-  than 10 failures were recorded before it in that serial order (D-015). Different emails never wait on each other.
+  60 s old. 429 responses are not themselves counted as failures (D-015). The 429 carries `Retry-After` (seconds
+  until the lock lifts). Unknown emails are counted and locked the same way.
+- Concurrency: only completed, failed password checks count. An attempt is admitted while failures + attempts still
+  in flight for that email < 10; otherwise it waits for those to finish, then decides. With N parallel
+  wrong-password attempts on a fresh email, exactly `min(N, 10)` get 401 and the rest 429. Overlapping correct
+  logins all succeed and record nothing. A flood on one email doesn't slow other emails or routes (D-015).
+- `429 rate_limited` "Server is busy, try again shortly" when the password-work queue is full (D-057), or when an
+  attempt could not be decided within 5 s because attempts for the same email were still in flight (D-015). Such an
+  attempt is not counted as a failure. Register can return the busy 429 too.
 
 ### `POST /api/auth/logout` — auth
 `204`, no body. That token is rejected with 401 from now on. Other tokens of the same user stay valid (D-014).
@@ -169,6 +177,9 @@ Body `email`, `password` (strings, required).
 
 ### `GET /api/me` — auth
 `200 {"user": {user}}` · `401 unauthenticated`
+
+Every authenticated route returns 401 unless the token is an HS256 JWT signed by this server **and** its session
+(`jti`) exists for that user, is not logged out and is less than 24 h old in database time (D-005).
 
 ---
 

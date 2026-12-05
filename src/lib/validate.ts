@@ -9,6 +9,13 @@ declare module 'fastify' {
   }
 }
 
+/**
+ * Postgres `text` cannot hold U+0000: such a value would fail in SQL with a 500. Apply to every string field that is
+ * stored or used in a query: `z.string().max(200).refine(noNul, NO_NUL)`.
+ */
+export const noNul = (s: string): boolean => !s.includes('\u0000');
+export const NO_NUL = 'must not contain NUL characters';
+
 /** One message naming every problem's field path, e.g. "items.0.quantity: must be at least 1". */
 export function formatZodError(error: z.ZodError, root = 'body'): string {
   return error.issues

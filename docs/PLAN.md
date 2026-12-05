@@ -28,7 +28,7 @@ speed 10 (only with ≥ 80 % hidden tests). So: core purchase flow early, concur
   rate limiter, forced 500 (generic message, no stack) · error responses are `application/json` · pagination util
   (limit 0/101/abc, forged cursor, cursor from another list).
 
-### 1. `auth` — register, login, logout, me
+### 1. `auth` — register, login, logout, me ✅ done
 Tables: `users`, `sessions`, `login_failures`.
 Tests: register 201 shape (no hash/token in user) · duplicate email any casing 409 `email_taken` · password 9/10/1024/1025
 chars · bad email · login 200 · wrong password and unknown email give identical 401 body · 10 failures then 11th

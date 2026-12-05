@@ -109,9 +109,45 @@ mentions CLAUDE.md as an allowed harness file), webhook features (lines 45–46,
   lower(email)))` across count → scrypt verify → failure insert. Attempts for one email are therefore strictly
   serial: with N parallel wrong attempts exactly `min(N, 10)` get 401, and a right password racing them gets 200
   only if fewer than 10 failures precede it. Different emails don't contend.
-- Trade-off: a login holds a pool connection for the scrypt time (~50 ms). Only same-email logins queue. A flood on
-  one email ties up at most the connections of that flood, and the global per-IP limiter (D-012) caps that. The other
-  reading (the 11th failure is a 401 and the 12th is a 429) is possible; the chosen one matches "more than 10 failed → 429".
+- Revised (2026-12-05, slice 1 review, second and third pass). History, so the reasons aren't lost:
+  (a) holding the lock and a pool connection through scrypt starved the pool at 300 parallel logins;
+  (b) pre-recording every attempt as a failure counted in-flight *valid* logins, so 10 overlapping correct logins
+  could lock out an 11th, and a crash left a phantom failure, but SPEC:147 counts failed logins only;
+  (c) waiting on a blocking advisory lock held a connection per waiter, so 6,000 parallel logins on one email gave
+  1,850 × 500 and broke other users' requests. A late `markFailed` timeout could also leave a wrong guess unrecorded.
+- Current design (`src/modules/auth/service.ts`):
+  1. **Admission**, at most one at a time per email: a per-process `KeyedMutex` (so a flood on one email holds at
+     most one connection), plus `pg_try_advisory_xact_lock` across processes, which never waits: if it isn't
+     acquired, back off with no connection held. A lock-free fast path answers 429 when ≥ 10 failures are already in
+     the window (failed rows only leave the window with time, so that read is final). Under the lock, one SELECT
+     (one snapshot) counts `failed` rows in the window and live `pending` rows. ≥ 10 failed → 429 lockout.
+     failed + pending < 10 → insert `pending`, admitted. Otherwise the outcome depends on attempts in flight:
+     sleep 10–30 ms and ask again; after 5 s → 429 "Server is busy" (never the lockout message, which SPEC:147
+     reserves for real failures).
+  2. Password check with no connection held, through the bounded queue (D-057).
+  3. Wrong → the row becomes `failed`, `created_at` reset to the failure time. Right → the row is deleted and the
+     session created. Both writes retry with backoff for up to 10 s after admission.
+     Retries must be idempotent, because a commit can land and its acknowledgement be lost. `markFailed` is one
+     upsert keyed by the attempt id: pending → failed (timed now); already failed → unchanged; pruned → re-created
+     under the same id. A retried attempt is therefore never counted twice. `deletePending` is naturally idempotent.
+     A retried session transaction can at worst leave one extra, never-issued session row, which expires in 24 h.
+- Counting in one statement matters: `markFailed` runs outside the lock, so two separate counts could miss a row
+  that flips pending → failed between them and admit an 11th wrong attempt (a test caught 11 × 401 once).
+- Crash and error safety: a `pending` row older than 30 s (`PENDING_TTL_SECONDS`) is ignored, so a crashed request
+  leaves nothing that counts as a failure. It can delay that email's deciding attempts (busy 429) for at most 30 s.
+  30 s is above the longest a live attempt stays pending (≤ 1.5 s queue + 10 s retries + one last write of
+  ≤ 5 s connect and 5 s statement ≈ 21.5 s), so a live attempt is never mistaken for a dead one.
+- If a write still fails after its retries, the client gets the generic 500 whether the password was right or
+  wrong, so an unrecorded wrong guess tells an attacker nothing: only 401 (always recorded) and 200 carry
+  information, and there are at most 10 informative failures per window.
+- Result: only real failures count; N parallel wrong attempts give exactly `min(N, 10)` × 401; overlapping valid
+  logins never lock each other out; other emails and routes are unaffected by one email's flood (6,000 parallel:
+  10 × 401, 5,990 × 429, no 5xx, another user's login 51 ms). A timer deletes attempts older than 1 h and expired
+  sessions every 5 minutes.
+- Trade-off: the per-email mutex is in-process coordination, not shared state; the database lock and rows stay the
+  source of truth with several instances. Waiting attempts poll every ~20 ms, but only while one email has close
+  to 10 attempts in flight. The other reading of the spec (the 11th failure is a 401 and the 12th is a 429) is
+  possible; the chosen one matches "more than 10 failed → 429".
 
 ## D-016 Missing login fields return 400
 - A body without `email`/`password` strings is 400 `validation_error`, not 401.
@@ -378,3 +414,22 @@ mentions CLAUDE.md as an allowed harness file), webhook features (lines 45–46,
   `maxParamLength` is raised to 2,048, so long ids route normally: 401 if unauthenticated, else `parseId` → 404.
 - The fresh-clone probe (`scripts/fresh-clone-check.sh`, changed at the human's request) now requires the exact
   health contract (HTTP 200, JSON content type, body `{"status":"ok"}`) instead of any 2xx.
+
+## D-056 NUL characters are rejected; login window is configurable for tests
+- Context: Postgres `text` cannot store U+0000, so a string containing it fails inside SQL and would surface as a
+  500 (SPEC:350 wants 4xx for malformed input). Separately, the lockout test "window passes → 200" would need a
+  60 s sleep.
+- Decision: every stored or queried string field uses `refine(noNul, NO_NUL)` from `src/lib/validate.ts` → 400
+  `validation_error`. Emails are also capped at 254 characters *after* lowercasing (`'İ'` lowercases to two code
+  points), and passwords must not contain unpaired surrogates (Node would hash them as U+FFFD). The failed-login window is `LOGIN_FAILURE_WINDOW_SECONDS` (default 60, the SPEC value; not set
+  in `docker-compose.yml`). Tests lower it to 1 s; the 10-failure threshold is a constant.
+- Trade-off: one more env var, documented as test-only.
+
+## D-057 Password hashing runs through a bounded queue
+- Context: scrypt takes ~20 ms on one of libuv's 4 threads. An unbounded flood of register/login requests queues
+  password work without limit, so latency grows for everyone and a pending login attempt (D-015) could outlive its TTL.
+- Decision: register and login hash through `WorkQueue` (`src/lib/work-queue.ts`): 4 running, at most
+  `PASSWORD_WORK_QUEUE_MAX` (default 256, ~1.5 s of work) waiting. Beyond that the request gets
+  429 `rate_limited` "Server is busy, try again shortly" at once, and a turned-away login is not counted as a failure.
+- Trade-off: under extreme bursts some valid logins get 429 and must retry. The limit is per process, which is
+  correct because it guards this process's CPU, not shared data.
