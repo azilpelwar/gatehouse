@@ -16,8 +16,8 @@ If code and this file disagree, the code is wrong unless SPEC.md says otherwise.
 | Unknown body fields | **rejected** on every JSON body, nested objects included. The 400 `validation_error` names the field except on pay, which names only the accepted field (D-050). | SPEC:350 |
 | Unknown query params | ignored | D-050 |
 | Body on a route that takes none | ignored (logout, publish, cancel, pay is not one of these) | D-050 |
-| JSON body limit | 100 KB → 413 `payload_too_large` (D-011) | SPEC:65 |
-| Malformed URL | invalid percent-encoding in the path (e.g. `/api/%`) → 400 `validation_error` `"Malformed URL"`, in the standard envelope (D-055). Path ids of any length are routed normally, so auth (401) runs first and an over-long id is a 404 (D-008) | SPEC:350 |
+| JSON body limit | 102,400 bytes → 413 `payload_too_large` (D-011) | SPEC:65 |
+| Malformed URL | invalid percent-encoding in the path (e.g. `/api/%`) → 400 `validation_error` `"Malformed URL"`, in the standard envelope (D-055). Path parameters up to 2,048 characters reach the route guards, so authentication precedes ID validation on protected routes (D-008, D-055) | SPEC:350 |
 
 ### Error shape
 
@@ -64,7 +64,7 @@ it under its locks.
 
 ### Pagination (SPEC:86)
 
-Every list: `?limit=` (default 50, max 100; above 100 is clamped to 100; below 1 or not an integer → 400) and
+Every paginated list: `?limit=` (default 50, max 100; above 100 is clamped to 100; below 1 or not an integer → 400) and
 `?cursor=` (opaque, server-signed; anything the server didn't issue for this list, including a re-encoded copy
 of a real cursor → 400, D-003).
 Response: `{"items": [...], "next_cursor": "<string>" | null}`. Items are ordered **oldest first**
@@ -72,78 +72,203 @@ Response: `{"items": [...], "next_cursor": "<string>" | null}`. Items are ordere
 
 ### Shared objects
 
-```jsonc
-// user — never includes password hash or token
-{"id": "uuid", "email": "Alice@example.com", "name": "Alice", "created_at": "2026-12-05T15:00:00.000Z"}
+Event objects always include nullable `team_id` and `cover_url`. Ticket type `remaining` subtracts sold tickets
+and pending holds from `quantity`. Free orders start paid with `expires_at: null`. Complimentary tickets have
+`order_id: null`. Ticket objects include `code` in buyer and holder views only (D-030).
 
-// org
-{"id": "uuid", "name": "Acme Events", "slug": "acme-events", "created_at": "..."}
+#### User
 
-// member
-{"user": {user}, "role": "owner" | "staff"}
-
-// event
+```json
 {
-  "id": "uuid", "org_id": "uuid",
-  "title": "Spring Gala", "description": "…",
+  "id": "00000000-0000-4000-8000-000000000001",
+  "email": "Alice@example.com",
+  "name": "Alice",
+  "created_at": "2026-12-05T15:00:00.000Z"
+}
+```
+
+#### Organization
+
+```json
+{
+  "id": "00000000-0000-4000-8000-000000000002",
+  "name": "Acme Events",
+  "slug": "acme-events",
+  "created_at": "2026-12-05T15:00:00.000Z"
+}
+```
+
+#### Member
+
+```json
+{
+  "user": {
+    "id": "00000000-0000-4000-8000-000000000001",
+    "email": "Alice@example.com",
+    "name": "Alice",
+    "created_at": "2026-12-05T15:00:00.000Z"
+  },
+  "role": "owner"
+}
+```
+
+#### Event
+
+```json
+{
+  "id": "00000000-0000-4000-8000-000000000003",
+  "org_id": "00000000-0000-4000-8000-000000000002",
+  "title": "Spring Gala",
+  "description": "An evening of live music",
   "timezone": "America/Toronto",
-  "starts_at_local": "2027-03-14T10:00", "ends_at_local": "2027-03-14T12:00",
-  "starts_at": "2027-03-14T14:00:00.000Z", "ends_at": "2027-03-14T16:00:00.000Z",
-  "status": "draft" | "published" | "cancelled",
-  "team_id": "uuid" | null,     // CR-1: the event's team; null = no team. On every event object, public ones too
-  "cover_url": "/api/events/<id>/cover" | null,
-  "created_at": "...", "updated_at": "..."
+  "starts_at_local": "2027-03-14T10:00",
+  "ends_at_local": "2027-03-14T12:00",
+  "starts_at": "2027-03-14T14:00:00.000Z",
+  "ends_at": "2027-03-14T16:00:00.000Z",
+  "status": "published",
+  "team_id": null,
+  "cover_url": null,
+  "created_at": "2026-12-05T15:00:00.000Z",
+  "updated_at": "2026-12-05T15:00:00.000Z"
 }
+```
 
-// ticket_type
+#### Ticket type
+
+```json
 {
-  "id": "uuid", "event_id": "uuid", "name": "General",
-  "price_cents": 2500, "quantity": 100, "max_per_order": 10,
-  "sales_start": "2027-01-01T00:00:00.000Z" | null, "sales_end": null,
-  "remaining": 97,            // quantity − (sold, non-void tickets incl. comps) − (units in pending orders)
-  "created_at": "..."
+  "id": "00000000-0000-4000-8000-000000000004",
+  "event_id": "00000000-0000-4000-8000-000000000003",
+  "name": "General",
+  "price_cents": 2500,
+  "quantity": 100,
+  "max_per_order": 10,
+  "sales_start": null,
+  "sales_end": null,
+  "remaining": 98,
+  "created_at": "2026-12-05T15:00:00.000Z"
 }
+```
 
-// order
+#### Order
+
+```json
 {
-  "id": "uuid", "user_id": "uuid", "event_id": "uuid",
-  "items": [{"ticket_type_id": "uuid", "quantity": 2, "unit_price_cents": 2500}],
+  "id": "00000000-0000-4000-8000-000000000005",
+  "user_id": "00000000-0000-4000-8000-000000000001",
+  "event_id": "00000000-0000-4000-8000-000000000003",
+  "items": [
+    {
+      "ticket_type_id": "00000000-0000-4000-8000-000000000004",
+      "quantity": 2,
+      "unit_price_cents": 2500
+    }
+  ],
   "total_cents": 5000,
-  "status": "pending" | "paid" | "cancelled" | "expired" | "partially_refunded" | "refunded",
-  "expires_at": "..." | null,   // null for orders created directly as paid (total 0) (D-027)
-  "card_last4": "4242" | null,
-  "created_at": "...", "paid_at": "..." | null
+  "status": "paid",
+  "expires_at": "2026-12-05T15:10:00.000Z",
+  "card_last4": "4242",
+  "created_at": "2026-12-05T15:00:00.000Z",
+  "paid_at": "2026-12-05T15:01:00.000Z"
 }
+```
 
-// ticket
+#### Ticket with a buyer-visible code
+
+```json
 {
-  "id": "uuid", "order_id": "uuid" | null,   // null for CSV-imported complimentary tickets
-  "event_id": "uuid", "ticket_type_id": "uuid",
-  "holder_email": "alice@example.com", "holder_name": "Alice",
-  "code": "base64url, 43 chars",  // ONLY in buyer/holder views (D-030)
-  "status": "valid" | "void" | "checked_in",
-  "checked_in_at": "..." | null,
-  "created_at": "..."
+  "id": "00000000-0000-4000-8000-000000000006",
+  "order_id": "00000000-0000-4000-8000-000000000005",
+  "event_id": "00000000-0000-4000-8000-000000000003",
+  "ticket_type_id": "00000000-0000-4000-8000-000000000004",
+  "holder_email": "Alice@example.com",
+  "holder_name": "Alice",
+  "code": "Hy34S2ZZWcbU_gjwYaPlqmrZEaXICUJQTu9myNGECdA",
+  "status": "valid",
+  "checked_in_at": null,
+  "created_at": "2026-12-05T15:01:00.000Z"
 }
+```
 
-// refund
-{"id": "uuid", "order_id": "uuid", "ticket_ids": ["uuid"], "amount_cents": 2500, "created_at": "..."}
+#### Refund
 
-// ledger entry — payment amounts are > 0; refund amounts are >= 0 (a refund of free tickets is a 0-cent entry, D-048)
-{"id": "uuid", "org_id": "uuid", "order_id": "uuid", "type": "payment" | "refund", "amount_cents": 5000, "created_at": "..."}
+```json
+{
+  "id": "00000000-0000-4000-8000-000000000007",
+  "order_id": "00000000-0000-4000-8000-000000000005",
+  "ticket_ids": [
+    "00000000-0000-4000-8000-000000000006"
+  ],
+  "amount_cents": 2500,
+  "created_at": "2026-12-05T15:02:00.000Z"
+}
+```
 
-// team (CR-1)
-{"id": "uuid", "org_id": "uuid", "name": "Music", "parent_team_id": "uuid" | null, "created_at": "..."}
+#### Ledger entry
 
-// team member (CR-1)
-{"user": {user}, "role": "lead" | "member"}
+```json
+{
+  "id": "00000000-0000-4000-8000-000000000008",
+  "org_id": "00000000-0000-4000-8000-000000000002",
+  "order_id": "00000000-0000-4000-8000-000000000005",
+  "type": "payment",
+  "amount_cents": 5000,
+  "created_at": "2026-12-05T15:01:00.000Z"
+}
+```
 
-// webhook — secret never included
-{"id": "uuid", "org_id": "uuid", "url": "https://hooks.example.com/x", "events": ["order.paid"], "created_at": "..."}
+#### Team
 
-// webhook delivery attempt
-{"id": "uuid", "webhook_id": "uuid", "event_id": "uuid", "event_type": "order.paid",
- "attempt": 1, "status_code": 200 | null, "created_at": "..."}
+```json
+{
+  "id": "00000000-0000-4000-8000-000000000009",
+  "org_id": "00000000-0000-4000-8000-000000000002",
+  "name": "Music",
+  "parent_team_id": null,
+  "created_at": "2026-12-05T15:00:00.000Z"
+}
+```
+
+#### Team member
+
+```json
+{
+  "user": {
+    "id": "00000000-0000-4000-8000-000000000001",
+    "email": "Alice@example.com",
+    "name": "Alice",
+    "created_at": "2026-12-05T15:00:00.000Z"
+  },
+  "role": "lead"
+}
+```
+
+#### Webhook
+
+```json
+{
+  "id": "00000000-0000-4000-8000-000000000010",
+  "org_id": "00000000-0000-4000-8000-000000000002",
+  "url": "https://hooks.example.com/x",
+  "events": [
+    "order.paid"
+  ],
+  "created_at": "2026-12-05T15:00:00.000Z"
+}
+```
+
+#### Webhook delivery attempt
+
+```json
+{
+  "id": "00000000-0000-4000-8000-000000000011",
+  "webhook_id": "00000000-0000-4000-8000-000000000010",
+  "event_id": "00000000-0000-4000-8000-000000000012",
+  "event_type": "order.paid",
+  "attempt": 1,
+  "status_code": 200,
+  "created_at": "2026-12-05T15:01:00.000Z"
+}
 ```
 
 ---
@@ -164,15 +289,15 @@ Response: `{"items": [...], "next_cursor": "<string>" | null}`. Items are ordere
 | `password` | string | 10–1,024 characters (inclusive) |
 | `name` | string | 1–200 chars after trim |
 
-Email and name are trimmed and stored as sent (D-013). Strings containing U+0000, emails longer than 254 characters
-once lowercased, and passwords with unpaired UTF-16 surrogates are rejected with 400 (D-056).
+Email and name are trimmed and stored with their original case (D-013). Both reject U+0000. Email must also fit
+within 254 characters after lowercasing. Passwords reject unpaired UTF-16 surrogates (D-056).
 
 - `201 {"user": {user}, "token": "<jwt>"}`
 - `400 validation_error` · `409 email_taken` (any casing of an existing email)
 
 ### `POST /api/auth/login` — no auth
-Body `email` (string, 1–254 chars after trim), `password` (string, ≤ 1,024 chars). Any other value of the right type
-is an ordinary failed login (401), not a 400.
+Body `email` (string, 1–254 chars after trim and lowercasing, without U+0000) and `password` (string, ≤ 1,024 chars).
+An email that passes these checks can still fail authentication with 401.
 - `200 {"user": {user}, "token": "<jwt>"}`
 - `400 validation_error` (missing/wrong type)
 - `401 unauthenticated` — same message (`"Invalid email or password"`) for unknown email and wrong password
@@ -216,8 +341,16 @@ Every authenticated route returns 401 unless the token is an HS256 JWT signed by
 ordered by the org's `created_at` (oldest first).
 
 ```json
-{"items": [{"id": "uuid", "name": "Acme Events", "slug": "acme-events", "created_at": "...", "role": "owner"}],
- "next_cursor": null}
+{
+  "items": [{
+    "id": "00000000-0000-4000-8000-000000000002",
+    "name": "Acme Events",
+    "slug": "acme-events",
+    "created_at": "2026-12-05T15:00:00.000Z",
+    "role": "owner"
+  }],
+  "next_cursor": null
+}
 ```
 
 ### `GET /api/orgs/{orgId}` — member
@@ -253,7 +386,7 @@ owners removing each other at once give one `204` and one `404` (D-019).
 
 Teams split an org into a tree (a root team is level 1, at most **5** levels). Permissions inherit down the tree.
 Decisions: D-062 (contract details), D-063 (concurrency), D-064 (re-checks under lock), D-065 (lead webhooks),
-D-066 (routes built later).
+D-066 (access on orders and operations routes).
 
 **Words.** A team's *subtree* is the team plus all its descendants. A user *covers* an event if the event has no
 team, or its team is in the subtree of any team the user belongs to. A user *leads* an event if its team is in the
@@ -358,7 +491,7 @@ Every route below that takes `{eventId}` returns that same 404 for an event the 
 other check (CR-1 rule 8).
 
 ### `PATCH /api/orgs/{orgId}/events/{eventId}` — owner, staff
-Any subset of the create fields; only sent fields change. `null` for a field → 400. Changing `timezone` alone
+Any subset of the create fields; only sent fields change. `null` is accepted for `team_id` only. Changing `timezone` alone
 recomputes `starts_at`/`ends_at` from the stored local times; the merged result is validated as on create.
 Empty body → 200, unchanged. Allowed on draft and published events.
 
@@ -495,7 +628,7 @@ Header `Idempotency-Key`: required, 1–255 chars, printable ASCII (0x20–0x7E)
 | Field | Type | Rules |
 |---|---|---|
 | `items` | array | ≥ 1 line; any number of lines and ticket types within the 100 KB body limit (D-028, D-071) |
-| `items[].ticket_type_id` | string | must be a ticket type of this event (a non-UUID too) → else `400 validation_error` |
+| `items[].ticket_type_id` | string | ≤ 100 chars. Must identify a ticket type of this event, otherwise `400 validation_error` |
 | `items[].quantity` | integer | 1–1,000,000 per line (D-069); the summed total per type is checked against `max_per_order` |
 
 Lines for the same ticket type are summed. Everything below runs in one transaction that first takes a
@@ -589,10 +722,10 @@ ARCHITECTURE "Lock order").
 
 ### `POST /api/orgs/{orgId}/orders/{orderId}/refunds` — owner, or lead of the order's event (CR-1)
 CR-1: staff in a team who don't cover the order's event → 404. Staff who can see it but don't lead it → 403.
-Header `Idempotency-Key` (same rules as orders). Body `ticket_ids`: at least 1 string (each ≤ 100 chars), duplicates
+Header `Idempotency-Key` (same rules as orders). Body `ticket_ids`: at least 1 string (each ≤ 100 chars, without U+0000), duplicates
 removed, no count cap: the 100 KB body limit allows about 2,500 ids (D-075).
 Same per-key advisory lock as orders, with scope `refund` (D-031).
-1. `401` → `404` (non-member, or order not for this org's events) → `403` (staff). Access checks always apply,
+1. `401` → `404` (non-member, or order not for this org's events) → `403` (staff without lead access to the event). Access checks always apply,
    on replays too (authorisation can change; a demoted owner can't replay a refund). They run once without locks and
    again after the key lock, before any stored response is returned, under the event and membership locks (D-076):
    a request that queued on its key while the caller lost access gets 404 (event no longer visible) or 403.
@@ -612,9 +745,9 @@ Same per-key advisory lock as orders, with scope `refund` (D-031).
 CR-1: for a lead, `items` hold only entries whose order's event they lead, and `summary` sums exactly those entries.
 Other staff → 403.
 `200 {"items": [{ledger entry}], "next_cursor": ..., "summary": {"gross_cents": n, "refunded_cents": n, "net_cents": n}}`.
-`summary` covers the whole org whatever page is requested. Items and summary are read in one `REPEATABLE READ`
+`summary` covers the caller’s full visible scope on every page. Items and summary are read in one `REPEATABLE READ`
 snapshot so they agree with each other. 0-cent refund entries appear in `items` and add 0 to the summary.
-· `401` → `404` → `403`
+· `401` → `404` → `403` → `400 validation_error` (invalid pagination)
 
 ### `POST /api/events/{eventId}/ticket-types/{ttId}/waitlist` — auth
 1. `401` → `404` (event not published/unknown, or ticket type not in event)
@@ -674,17 +807,21 @@ moment as a promotion is either promoted (and not on the list) or gone (and the 
 
 ## Check-in, attendees, CSV, covers (SPEC:276–315)
 
-CR-1: every route here takes an event, so staff in a team get 404 for events they don't cover (rule 8).
+Org routes in this section return 404 to team staff who do not cover the event (CR-1 rule 8).
+Both multipart routes allow at most one file and 10 ignored text fields of up to 1,024 bytes each.
+More than 11 parts or an oversized field returns `413 payload_too_large`. A missing boundary returns
+`400 validation_error`. An upload still in progress after 30 seconds has its connection closed (D-082).
 
 ### `POST /api/orgs/{orgId}/events/{eventId}/check-in` — owner, staff
-Body `code` (string, 1–200 chars).
+Body `code` (string, 1–200 chars, without U+0000).
 - `200 {"ticket": {ticket}}` with `status: "checked_in"`, `checked_in_at` set; `ticket.checked_in` fires
 - `401` → `404` (org/event, team visibility) → `400` (body) → `404` (unknown code, or code for another event) →
   `409 ticket_void` → `409 already_checked_in` (D-074). Response tickets and the webhook carry no `code`. Concurrent scans of one code: exactly one 200.
 
 ### `GET /api/orgs/{orgId}/events/{eventId}/attendees` — owner, staff
 `200` paginated list of tickets (all statuses, no `code`). `?q=` (≤ 200 chars): case-insensitive substring of
-`holder_name` or `holder_email`; `%`, `_` and `\` matched literally.
+`holder_name` or `holder_email`. The query rejects U+0000 and treats `%`, `_` and `\` literally.
+· `401` · `404` · `400 validation_error` (invalid search or pagination).
 
 ### `POST /api/orgs/{orgId}/events/{eventId}/attendees/import` — owner, staff
 `multipart/form-data`, field `file`: UTF-8 CSV (BOM allowed), header row `email,name,ticket_type` (any column

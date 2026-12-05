@@ -670,12 +670,11 @@ mentions CLAUDE.md as an allowed harness file), webhook features (lines 45–46,
   - The 50-webhook cap stays per org (leads' webhooks count).
 - Trade-off: one recursive query per emit (≤ 5 levels).
 
-## D-066 CR-1 on routes not built yet
-- Context: orders, refunds, ledger, check-in, attendees, CSV and covers don't exist yet. Rule 8 and the lead rules
-  apply to them.
-- Decision (scheduled in docs/PLAN.md "CR integration"; the shared helper is `src/modules/teams/access.ts`):
-  - every org route taking an event or something inside it → `canSee` → 404; org-wide lists (orders, attendees,
-    ledger, CSV) filter with `eventTeamFilter`;
+## D-066 CR-1 access on orders and operations routes
+- Context: Addendum A extended Rule 8 and the lead rules to orders, refunds, ledger, check-in, attendees, CSV and covers.
+- Decision (implemented across the applicable slices using `src/modules/teams/access.ts`):
+  - every org route taking an event or something inside it → `canSee` → 404; org-wide order lists filter by covered events, while the ledger filters by led events for staff.
+    Attendee list and CSV export use event-scoped access checks;
   - `GET /orders/{id}` and pay/cancel: org staff who can't see the order's event are "anyone else" → 404, not the
     SPEC:121 403. Staff who can see it keep 403 for pay/cancel. A buyer always reaches their own order (rule 9);
   - refunds: owners, or a lead of the order's event. Staff who can see the event but don't lead it → 403; staff who
