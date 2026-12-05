@@ -46,6 +46,8 @@ export type EventRow = {
   ends_at: Date;
   status: EventStatus;
   team_id: string | null;
+  /** Slice 12 (D-081): true when a row exists in event_covers. */
+  has_cover: boolean;
   created_at: Date;
   updated_at: Date;
 };
@@ -68,7 +70,8 @@ export type TicketTypeRow = {
 };
 
 const EVENT_COLS = `e.id, e.org_id, e.title, e.description, e.timezone, e.starts_at_local, e.ends_at_local,
-  e.starts_at, e.ends_at, e.status, e.team_id, e.created_at, e.updated_at`;
+  e.starts_at, e.ends_at, e.status, e.team_id, e.created_at, e.updated_at,
+  EXISTS (SELECT 1 FROM event_covers c WHERE c.event_id = e.id) AS has_cover`;
 const TT_COLS = `id, event_id, name, price_cents, quantity, max_per_order,
   ${epochMicrosSql('sales_start')} AS sales_start_us, ${epochMicrosSql('sales_end')} AS sales_end_us,
   sold_count, held_count, created_at`;
@@ -98,7 +101,7 @@ export function toEvent(row: EventRow): Event {
     ends_at: row.ends_at.toISOString(),
     status: row.status,
     team_id: row.team_id,
-    cover_url: null, // covers arrive in their own slice
+    cover_url: row.has_cover ? `/api/events/${row.id}/cover` : null, // D-081
     created_at: row.created_at.toISOString(),
     updated_at: row.updated_at.toISOString(),
   };

@@ -689,12 +689,22 @@ Body `code` (string, 1–200 chars).
 ### `POST /api/orgs/{orgId}/events/{eventId}/attendees/import` — owner, staff
 `multipart/form-data`, field `file`: UTF-8 CSV (BOM allowed), header row `email,name,ticket_type` (any column
 order, case-insensitive headers), RFC 4180 quoting.
-- `200 {"imported": 3, "errors": [{"row": 2, "reason": "invalid email"}]}`; `row` counts data rows from 1
-- Each valid row → one complimentary ticket (price 0, `order_id: null`, no ledger entry) for that holder.
-  Invalid rows (bad email, empty/too-long name, unknown ticket type name, wrong column count) are skipped and reported.
-- `401` → `404` → `413 payload_too_large` (file > 1,048,576 bytes, or > 1,000 data rows) →
-  `400 validation_error` (not multipart, no `file`, missing header columns) → `409 event_cancelled` →
-  `409 sold_out` (valid rows need more than `remaining` of any type: nothing created)
+Header cells are trimmed and case-insensitive; extra columns are ignored; `email`, `name` or `ticket_type` missing or
+present twice → 400. Blank lines are skipped and not counted. A quoted field may span lines; that record is one row.
+A record with text after a closing quote is reported as `malformed row` when its end is still certain (no `"` in
+the rest of that line) and the rows around it import; when it isn't, the whole file is 400 (D-080).
+- `200 {"imported": 3, "errors": [{"row": 2, "reason": "invalid email"}]}`; `row` counts non-blank data rows from 1;
+  `errors` is sorted by row. A file with only a header → `200 {"imported": 0, "errors": []}`.
+- Each valid row → one complimentary ticket (price 0, `order_id: null`, no ledger entry, no webhook) for that holder,
+  in status `valid` with its own `code`. Email and name are trimmed; the email's case is kept. Ticket type names
+  match trimmed and case-insensitively. Comps ignore sales windows; draft events accept imports.
+- Row `reason`s, first failing wins: `malformed row` · `wrong number of columns` · `invalid characters` (NUL in a field) ·
+  `invalid email` · `name is required` · `name too long` (> 200) · `unknown ticket type`. Invalid rows are skipped.
+- `401` → `404` (checked before the body is read) → `413 payload_too_large` (file > 1,048,576 bytes) →
+  `413` (a second file part, > 10 text fields, > 11 parts) / `400 validation_error` (not multipart, no `file` part,
+  a body that ends before its closing boundary, invalid UTF-8, empty file, unterminated quote or a record whose end
+  is ambiguous, header) → `413 payload_too_large` (> 1,000 data rows) → `409 event_cancelled` → `409 sold_out` (valid rows need more than
+  `remaining` of any type: nothing created; overdue holds freed by inline expiry still go to waiters first) (D-080)
 
 ### `GET /api/orgs/{orgId}/events/{eventId}/attendees.csv` — owner, staff
 `200`, `Content-Type: text/csv; charset=utf-8`, header `ticket_id,email,name,ticket_type,status,checked_in_at`,
@@ -705,11 +715,19 @@ characters is `=` `+` `-` `@` or a full-width/small form of
 them (`＝` `＋` `－` `＠` `﹦` `﹢` `﹣` `﹫`) (D-038, D-078). · `401` · `404`
 
 ### `PUT /api/orgs/{orgId}/events/{eventId}/cover` — owner, staff
-`multipart/form-data`, field `file`. Type sniffed from magic bytes only (PNG `89 50 4E 47 0D 0A 1A 0A`, JPEG `FF D8 FF`).
-- `200 {"cover_url": "/api/events/<eventId>/cover"}`; replaces any previous cover
-- `401` → `404` → `413 payload_too_large` (> 5,242,880 bytes) → `400 unsupported_media_type` /
-  `400 validation_error` (no file) → `409 event_cancelled` (D-039)
+`multipart/form-data`, field `file`. Type taken from the bytes only (PNG `89 50 4E 47 0D 0A 1A 0A`, JPEG `FF D8 FF`),
+and the file must be a complete, well-formed PNG or JPEG: chunk/segment structure, PNG CRCs, IHDR/SOF fields, and
+IEND/EOI at the very end are checked (pixels aren't decoded) (D-081).
+Filename and the part's Content-Type are ignored. Draft events accept a cover.
+- `200 {"cover_url": "/api/events/<eventId>/cover"}`; replaces any previous cover. Every event object then has this
+  `cover_url` (null until a cover is uploaded).
+- `401` → `404` (checked before the body is read) → `413 payload_too_large` (> 5,242,880 bytes) →
+  `413` (a second file part, > 10 text fields, > 11 parts) / `400 validation_error` (not multipart, no `file` part,
+  a body that ends before its closing boundary) → `400 unsupported_media_type` (not a complete PNG/JPEG: empty,
+  signature-only, truncated, trailing bytes; the previous cover is kept) →
+  `409 event_cancelled` (D-039, D-081)
 
 ### `GET /api/events/{eventId}/cover` — no auth
-`200` image bytes with `Content-Type: image/png` or `image/jpeg`, `X-Content-Type-Options: nosniff`.
-`404` if the event isn't published or has no cover.
+`200` image bytes with `Content-Type: image/png` or `image/jpeg`, `X-Content-Type-Options: nosniff`,
+`Cross-Origin-Resource-Policy: cross-origin` (D-082).
+`404 not_found` if the event isn't published (draft or cancelled), has no cover, or the id is unknown or malformed.

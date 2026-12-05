@@ -297,7 +297,8 @@ an order must include all of that order's types in its L3 batch.
 | Ticket type create / PATCH | L2 share (status check) → L2m → L2c (staff) → L3 the type (PATCH) |
 | Event PATCH / publish | L2 update → L2m → L2c (staff; plus the new team's path on a team change) |
 | Check-in | L2 share → L2m → L2c (staff) → L5 `UPDATE tickets ... WHERE code=$1 AND event_id=$2 AND status='valid'` |
-| CSV import | L2 share → L3 named types ∪ types of overdue orders → L4 overdue orders (inline expiry) → insert comp tickets |
+| CSV import | L2 share → L2m → L2c (staff) → L3 named types ∪ types of overdue orders → L4 overdue orders (inline expiry) → insert comp tickets → `sold_count` up |
+| Cover upload | L2 share → L2m → L2c (staff) → upsert `event_covers` (one row per event) |
 | Waitlist join | L2 share → L3 type ∪ types of overdue orders → L4 overdue orders (inline expiry) → L6 |
 | Waitlist leave | L2 share → L3 type → L6 |
 | Member add / PATCH / DELETE | L1 org update (DELETE cascades to the user's `team_memberships`) |

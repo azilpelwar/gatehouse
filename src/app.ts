@@ -10,6 +10,8 @@ import { loadSecrets, type Secrets } from './db/secrets.js';
 import { errors } from './lib/errors.js';
 import { authRoutes } from './modules/auth/routes.js';
 import { checkInRoutes } from './modules/checkin/routes.js';
+import { coverRoutes } from './modules/covers/routes.js';
+import { csvImportRoutes } from './modules/csv-import/routes.js';
 import { eventCancelRoutes } from './modules/event-cancel/routes.js';
 import { eventRoutes } from './modules/events/routes.js';
 import { healthRoutes } from './modules/health/routes.js';
@@ -75,6 +77,8 @@ export async function buildApp(opts: BuildAppOptions = {}): Promise<FastifyInsta
     genReqId: () => randomUUID(),
     requestIdHeader: false,
     trustProxy: false,
+    // Backstop for slow request bodies (D-082). Node checks it only every 30 s; uploads have their own, exact timer.
+    requestTimeout: 60_000,
     // Over-long path params must reach our hooks (401 first, then parseId → 404, D-008) instead of the router's
     // 414 reply, which skips both. 2,048 matches the longest URL we accept anywhere (D-011).
     routerOptions: { maxParamLength: 2048 },
@@ -116,6 +120,15 @@ export async function buildApp(opts: BuildAppOptions = {}): Promise<FastifyInsta
       await api.register(refundRoutes);
       await api.register(eventCancelRoutes);
       await api.register(webhookRoutes(resolve));
+      // File uploads (D-081, D-082): here no body is ever read by a parser, so the 401/404 checks run before any body
+      // error and a caller who can't see the event never learns about the upload (CR-1.22, CR-1.23). The handler then
+      // reads and validates the whole multipart body with readUploadedFile() (413 / 400) before it writes anything.
+      await api.register(async (uploads) => {
+        uploads.removeAllContentTypeParsers();
+        uploads.addContentTypeParser('*', (_request, _payload, done) => done(null, undefined));
+        await uploads.register(coverRoutes);
+        await uploads.register(csvImportRoutes);
+      });
     },
     { prefix: '/api' },
   );

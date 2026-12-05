@@ -160,7 +160,7 @@ and rows, formula cells (`=1+1`, `+`, `-`, `@`) neutralised, quotes/newlines in 
   code lookup); covered events work as before.
 - [CR-1.28b] `ticket.checked_in` emitted with the event id.
 
-### 11. `csv-import` — attendee import
+### 11. `csv-import` — attendee import ✅ done
 Tests: 3 valid rows → imported 3, comps with order_id null, no ledger, `remaining` down · invalid rows reported with
 1-based row numbers while valid rows import · unknown ticket type name · header missing column → 400 · not multipart
 → 400 · 1,048,577-byte file → 413 · 1,001 rows → 413 (1,000 OK) · valid rows exceed remaining → 409 `sold_out`, nothing
@@ -170,7 +170,7 @@ created · BOM and quoted fields · cancelled event 409 · staff allowed, non-me
   without it a cancel with comps would fail `CHECK (sold_count >= 0)`. Add a cancel test with imported comps here
   (comps void, `sold_count` back to its earlier value, no refund or ledger entry).
 
-### 12. `covers` — upload and serve
+### 12. `covers` — upload and serve ✅ done
 Tables: `event_covers`.
 Tests: PNG and JPEG detected by bytes (wrong filename/content-type ignored) · GIF / text / PNG-named text → 400
 `unsupported_media_type` · 5,242,881 bytes → 413 (5,242,880 OK) · replace · `cover_url` on event, null before ·
@@ -250,8 +250,8 @@ Addenda will arrive mid-event (SPEC:17): handle each with `/change-request`.
 | CR-1.19 | Staff who leave their last team see every event again | 2b + 3 | ✅ |
 | CR-1.20 | Rule 8 on orders (detail, pay/cancel 404, org orders list) | 5 orders, 6 payments | ✅ |
 | CR-1.21 | Rule 8 on check-in, attendees, CSV export | 10 check-in | ✅ |
-| CR-1.22 | Rule 8 on CSV import | 11 csv-import | ⬜ |
-| CR-1.23 | Rule 8 on covers | 12 covers | ⬜ |
+| CR-1.22 | Rule 8 on CSV import | 11 csv-import | ✅ |
+| CR-1.23 | Rule 8 on covers | 12 covers | ✅ |
 | CR-1.24 | Rule 8 on event cancel | 9 event-cancel | ✅ |
 | CR-1.25 | Leads refund orders of events they lead | 7 refunds | ✅ |
 | CR-1.26 | Leads read the ledger: only led events' entries; `summary` over the same | 7 refunds | ✅ |
@@ -298,8 +298,8 @@ manager scope, `emit` filter) → `test/teams.test.ts`; `EVENT_KEYS` in `test/ev
 - [x] CR-1.19 last team → full access — 3 — test/teams.test.ts:"a staff member removed from their last team sees every event again (rule 3)"
 - [x] CR-1.20 orders rule 8 — slices 5 and 6 — test/orders.test.ts covers detail, cancel and org list. test/payments.test.ts covers 404 and 403 for pay by non-buyers.
 - [x] CR-1.21 check-in/attendees/CSV rule 8 — slice 10 — test/check-in.test.ts:"returns 404 to staff who do not cover the event (check-in before the code lookup); covering staff work as before"
-- [ ] CR-1.22 CSV import rule 8 — slice 11 — test/csv-import.test.ts (to write)
-- [ ] CR-1.23 covers rule 8 — slice 12 — test/covers.test.ts (to write)
+- [x] CR-1.22 CSV import rule 8 — slice 11 — test/csv-import.test.ts
+- [x] CR-1.23 covers rule 8 — slice 12 — test/covers.test.ts
 - [x] CR-1.24 event cancel rule 8 — slice 9 — test/event-cancel.test.ts:"[CR-1.24] staff in a team that does not cover the event → 404; staff who can see it → 403"
 - [x] CR-1.25 lead refunds — slice 7 — test/refunds.test.ts:"owner and leads of the event's team or an ancestor refund; others get 403, or 404 if they can't see it", "a lead removed from their team gets 403, also when replaying their own refund"
 - [x] CR-1.26 lead ledger — slice 7 — test/refunds.test.ts:"a lead sees only entries of events they lead, with the summary over exactly those; moving an event moves them [CR-1.26]"

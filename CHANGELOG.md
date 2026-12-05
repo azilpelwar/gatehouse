@@ -18,6 +18,15 @@ Change requests are numbered as in `docs/CHANGE-REQUESTS.md`.
   cancels pending ones, clears waitlists and fires `event.cancelled`.
 - Check-in and attendees: `POST /api/orgs/{orgId}/events/{eventId}/check-in` (fires `ticket.checked_in`),
   `GET .../attendees` (paginated, `?q=` search) and `GET .../attendees.csv` (formula-safe CSV).
+- CSV import: `POST /api/orgs/{orgId}/events/{eventId}/attendees/import` (owner, staff; `multipart/form-data`)
+  creates complimentary tickets (no order, no ledger entry) from an `email,name,ticket_type` CSV and reports invalid
+  rows; all-or-nothing `409 sold_out` when the valid rows don't fit (D-080).
+- Covers: `PUT /api/orgs/{orgId}/events/{eventId}/cover` (PNG/JPEG sniffed from bytes, ≤ 5 MB) and public
+  `GET /api/events/{eventId}/cover` for published events; event objects now carry `cover_url` (D-081).
+- Additive migration `015_covers.sql` (event_covers). New dependency `@fastify/busboy` (multipart parsing for the two
+  upload routes only). Uploads are validated whole before anything is written and must arrive within 30 s (D-082);
+  covers must be complete PNG/JPEG files (D-081); CSV records with bad quoting but a certain end are reported as
+  `malformed row` instead of failing the file (D-080).
 - Additive migrations `013_refunds.sql` (refunds, refund_tickets) and `014_waitlist.sql` (waitlist_entries).
 
 ### Changed

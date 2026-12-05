@@ -359,6 +359,9 @@ mentions CLAUDE.md as an allowed harness file), webhook features (lines 45–46,
   library (native `Intl`) and no CSV library (small RFC 4180 parser with unit tests).
 - `fastify-plugin` (already a dependency of every `@fastify/*` plugin) so our own plugins (error handler, body
   parser, auth) apply to the whole app instead of an encapsulated child. Dev only: `tsx` for `npm run dev`.
+- Revised (2026-12-05, D-082): `@fastify/busboy` (the parser `@fastify/multipart` is built on) replaces
+  `@fastify/multipart`. The plugin treats a body that ends before its closing boundary as a normal end, so it can't
+  tell a complete upload from a cut-off one; busboy reports it.
 
 ## D-046 Submission files
 - The hackathon wants `DECISIONS.md`, `README.md` and `HARNESS.md` at the repo root (SPEC:24–26). `docs/DECISIONS.md`
@@ -870,3 +873,79 @@ mentions CLAUDE.md as an allowed harness file), webhook features (lines 45–46,
   transaction holds the type's row lock while the request (buyer or joiner) queues on it, adds two waiters, then
   releases it. Buyer → 201, both waiters promoted in `seq` order; joiner → 409 `not_sold_out`. A third case forces the
   widening round with an overdue hold on two types. All check exact counters and zero deadlock retries.
+
+## D-080 CSV import details (extends D-040)
+- Context: SPEC:297–303 fixes the columns, comps, row errors, `sold_out` and the 413 limits, but not how names match,
+  which rows count, the order of checks, or how comps meet held and waitlisted inventory.
+- Decision:
+  - `ticket_type` matches a type of this event by trimmed, case-insensitive name (names are unique that way, D-024).
+    Email and name are trimmed; email case is kept (`/me/tickets` matches case-insensitively). Extra header columns are
+    ignored; a duplicate required column is 400. Row error reasons, first failing wins: `wrong number of columns`,
+    `invalid characters` (NUL, which Postgres text can't hold), `invalid email`, `name is required`, `name too long`,
+    `unknown ticket type`.
+  - Check order: 401 → 404 (org, event, CR-1 visibility, **before the upload is read**) → 413 (file > 1,048,576
+    bytes, read with a hard cap) → 400 (not multipart, no `file`, invalid UTF-8, malformed CSV, header) → 413 (> 1,000
+    non-blank data rows, valid or not) → under the locks: 404 re-check → 409 `event_cancelled` → 409 `sold_out`.
+  - Comps ignore sales windows and the event start (staff issue them, D-039 allows drafts). They raise `sold_count`.
+  - Locks: L2 event share (membership and teams re-checked, D-059) → inline expiry on the imported types sized by the
+    import's need per type plus waiters (D-053, D-077, D-079), so released units reach waiters first → `remaining`
+    check on the locked rows → insert tickets → `addSold`. A `sold_out` after inline expiry still commits that expiry
+    and its promotions (D-072). No webhook (SPEC:326 lists none for imports).
+  - Parsing: strict UTF-8, one leading BOM dropped. Records end at LF, CRLF or a lone CR. A line that is empty or only
+    spaces/tabs (unquoted) is blank: skipped and not counted; `,,` is not blank (wrong number of columns). A `"` opens
+    a quoted field only as a field's first character; a `"` inside an unquoted field is text. An unterminated quoted
+    field, or text other than spaces/tabs after a closing quote, makes the whole file 400. The header is the first
+    non-blank record; a row must have exactly as many fields as the header.
+  - Recovery from a malformed record: text other than spaces/tabs after a closing quote breaks only that record when
+    its end is still certain, i.e. the rest of that physical line contains no `"`. The record then ends at that line
+    end, counts as a data row, and is reported as `malformed row` (checked before every other reason); the rows before
+    and after it import as usual. When the rest of the line has a `"`, where the record ends depends on how that
+    quote is read, so the whole file is 400, as are an unterminated quoted field, invalid UTF-8 and a bad or malformed
+    header row. Reasons, first failing wins: `malformed row`, then the six above.
+  - Type names are resolved with a plain read under the L2 share lock, before the L3 locks. A concurrent rename can
+    still match the old name; the ticket goes to that same type, so inventory stays exact.
+- Trade-off: a 1,000-row import holds its types' L3 locks for one transaction; inserts are chunked and small.
+
+## D-081 Cover upload details (extends D-043)
+- Type from the bytes only: PNG `89 50 4E 47 0D 0A 1A 0A`, JPEG `FF D8 FF`. Filename and part `Content-Type` are
+  ignored (SPEC:312). The file must also be a complete, well-formed image of that type, checked in one forward pass
+  over at most 5 MB with no pixel decoding and no allocation beyond the upload (bounded work):
+  - PNG: chunk lengths ≤ 2^31−1 and inside the file, valid type letters, every CRC-32 correct; IHDR first (13 bytes,
+    width/height ≥ 1, a legal bit depth for the colour type, methods 0, interlace 0/1); PLTE at most once, before
+    IDAT, required for palette images, forbidden for greyscale; ≥ 1 consecutive IDAT starting with a valid zlib
+    header; no unknown critical chunk; an empty IEND last.
+  - JPEG: SOI, then marker segments with lengths inside the file; exactly one SOF (precision 8/12/16, height and
+    width ≥ 1, 1–4 components, sampling 1–4, table ids 0–3) before the first SOS; each SOS well-formed and its
+    entropy-coded data reaching a marker (stuffed `FF00` and restart markers allowed); reserved markers rejected; EOI.
+  - Nothing may follow IEND / EOI. Anything else (empty, signature-only, truncated, trailing bytes, bad CRC) → 400
+    `unsupported_media_type`, and the previous cover is untouched.
+- Trade-off: pixel data isn't decoded, so a file with valid structure but corrupt compressed data is accepted (it
+  can't harm the server: it's stored and served as bytes with `nosniff`). Files with data after IEND/EOI (some phone
+  formats append a video) are rejected.
+- Check order: 401 → 404 (before the upload is read, CR-1.23) → 413 (> 5,242,880 bytes, read with a hard cap) → 400
+  → under the L2 event share lock: 404 re-check → 409 `event_cancelled` → upsert. The public GET serves only
+  published events (draft, cancelled → 404), with the stored type and `nosniff`.
+- The two upload routes live in their own scope where no content-type parser reads the body at all; every other route
+  still treats a multipart body as a non-JSON body (D-010). So a caller who can't see the event gets 404 whatever
+  the size or type of the body; the route's handler then reads it (D-082).
+
+## D-082 Upload bodies: validated whole, bounded in time
+- Context: an upload must not cause a write when the body turns out to be bad after the file, and a slow sender must
+  not hold memory indefinitely.
+- Decision:
+  - `readUploadedFile` (src/lib/upload.ts) streams the request into `@fastify/busboy` (D-045) and returns the `file`
+    part only after the closing boundary has been parsed, so CSV import and cover upload write nothing for a bad body.
+    Limits: the file ≤ the route's maximum (exactly the maximum is fine), 1 file part, ≤ 10 text fields of ≤ 1,024
+    bytes, ≤ 11 parts. A second file part, too many fields or parts, or an over-long field → 413
+    `payload_too_large`; not multipart, no boundary, no `file` part, a malformed body, or one that ends before its
+    closing boundary → 400 `validation_error`. Text fields are ignored. On any error the rest of the body is
+    drained and discarded so a keep-alive connection stays usable.
+  - The 401 → 404 checks still run before the body is read (CR-1.22, CR-1.23).
+  - The body must arrive within `uploadTimeoutMs` (30 s; a test knob, not an env var). After that the connection is
+    closed with no response: a sender trickling bytes can't keep up to 5 MB in memory. Fastify's `requestTimeout`
+    (60 s, checked by Node every 30 s) is a backstop for every other route.
+  - The public cover GET sends `Cross-Origin-Resource-Policy: cross-origin`, so other sites can show it in `<img>`
+    (helmet's default is same-origin).
+- Trade-off: a valid upload is held in memory until the closing boundary arrives (≤ 5 MB per request, bounded by
+  the timeout). Tests over a real socket (test/uploads-http.test.ts) cover what `inject()` can't.
+

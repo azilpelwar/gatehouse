@@ -60,6 +60,11 @@ export type Config = {
   webhookWorkerEnabled: boolean;
   webhookPollIntervalMs: number;
   webhookTimeoutMs: number;
+  /**
+   * Not an env var: the longest an upload's file may take to arrive (D-082). The socket is destroyed after that, so
+   * a slow sender can't keep up to 5 MB of memory per request. Tests shorten it.
+   */
+  uploadTimeoutMs: number;
 };
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
@@ -88,6 +93,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     webhookWorkerEnabled: true,
     webhookPollIntervalMs: 250,
     webhookTimeoutMs: 5_000,
+    uploadTimeoutMs: 30_000,
   };
 }
 
