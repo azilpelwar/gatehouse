@@ -25,8 +25,10 @@ Change requests are numbered as in `docs/CHANGE-REQUESTS.md`.
 - Refund replays are re-authorised after the idempotency-key lock, before the stored response is returned (D-076).
 - Inline expiry also covers the people already waiting, so a join gets `not_sold_out` and a buyer gets the unit when
   overdue holds free more units than the waitlist needs (D-077).
-- Attendee CSV export also guards formulas after leading whitespace, behind control/invisible characters, and in
-  full-width or small Unicode forms (D-078).
+- Attendee CSV export also guards formulas behind any leading run of whitespace, control and invisible characters,
+  and in full-width or small Unicode forms (D-078).
+- Inline expiry re-checks waitlist demand after taking the ticket-type locks, so joins that land while a request
+  waits for the lock can't cause a false `sold_out` or let a join in while an expired unit is free (D-079).
 - An order or waitlist request that is rejected after expiring overdue holds on its ticket types now keeps that
   expiry and the waitlist promotions it caused (D-072). Previously they were rolled back until the next sweep.
 - Buyers can pay held orders with the supported mock cards. Successful payments convert the hold to sold inventory,

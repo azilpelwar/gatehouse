@@ -274,8 +274,10 @@ an order must include all of that order's types in its L3 batch.
 1. *Discover, no locks*: per requested type, up to the requested quantity **plus the number of people already waiting on
    that type** (released units go to them first; D-070, D-077), find `pending` orders with `expires_at <= clock_timestamp()` that have an item in the
    requested types, and read **all** ticket types of those orders from `order_items`.
-2. *Lock*: L3 on `requested ∪ discovered` types, sorted by id, in one statement; then L4 on the discovered orders,
-   sorted by id.
+2. *Lock*: `SAVEPOINT`, then L3 on `requested ∪ discovered` types, sorted by id, in one statement. *Re-discover under
+   L3* (D-079): waiting counts are exact now and late demand is seen. If a hold found now has a type outside the batch,
+   `ROLLBACK TO SAVEPOINT` releases those L3 locks, the batch is widened and locked again (at most 4 rounds). Then L4 on
+   the discovered orders, sorted by id.
 3. *Re-check and expire*: for each locked order still `pending` and overdue, expire it, release its units on every
    one of its types and promote (L6), all under locks already held.
 4. An order that became overdue after phase 1 and has a type outside the locked batch is **left for the sweeper**

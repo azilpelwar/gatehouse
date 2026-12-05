@@ -1082,6 +1082,40 @@ describe('waitlist demand that grows while inline expiry waits for the type lock
     await expectNotOnList(f.actor, f.event.id, f.tt.id);
     await expectNoOrder(f.actor, f.event.id);
   });
+  it('demand found under the lock on a hold that also holds another type: the lock batch is widened, never L3 after L4', async () => {
+    // Type A (quantity 2): O1 holds A (overdue first); O2 holds A and B (overdue second). Nobody waits at discovery,
+    // so the buyer's unlocked discovery finds only O1 and locks only A. A waiter arrives; under A's lock the buyer
+    // rediscovers O2, whose type B is outside the batch: it must release A (savepoint), lock A and B in id order, and
+    // expire both holds.
+    const { event, tts } = await pubEvent(shop, [
+      { quantity: 2, price_cents: 2500 },
+      { quantity: 1, price_cents: 1000 },
+    ]);
+    const [a, b] = tts as [TicketType, TicketType];
+    const [h1, h2, w1, buyer] = await people(4);
+    const { order: o1 } = await placed(h1!.token, event.id, [line(a, 1)], noSweepApp);
+    await sleep(20); // O1's deadline strictly before O2's: discovery takes the oldest first
+    const { order: o2 } = await placed(h2!.token, event.id, [line(a, 1), line(b, 1)], noSweepApp);
+    await waitUntilOverdue(o1.id);
+    await waitUntilOverdue(o2.id);
+    const retriesBefore = transactionRetryCount();
+
+    const res = await demandArrivesDuringLockWait(a.id, [w1!], () =>
+      order(buyer!.token, event.id, [line(a, 1)], noSweepApp),
+    );
+    expect(res.statusCode, res.body).toBe(201);
+    expect(transactionRetryCount()).toBe(retriesBefore);
+
+    expect(await orderStatus(o1.id)).toBe('expired');
+    expect(await orderStatus(o2.id)).toBe('expired');
+    expect(await promotedUsers(a.id)).toEqual([w1!.id]);
+    await expectPromoted(w1!, event, a, 2500, 1);
+    // A: w1's and the buyer's holds (held 2, remaining 0). B: O2's unit released, nobody waiting (remaining 1).
+    expect(await counts(a.id)).toEqual({ held_count: 2, sold_count: 0 });
+    expect(await counts(b.id)).toEqual({ held_count: 0, sold_count: 0 });
+    expect(await remaining(event.id, a.id)).toBe(0);
+    expect(await remaining(event.id, b.id)).toBe(1);
+  });
 });
 
 describe('promotion on inline expiry (sweeper off, hold 1 s)', () => {

@@ -834,14 +834,39 @@ mentions CLAUDE.md as an allowed harness file), webhook features (lines 45–46,
   says to neutralise all of these.
 - Decision: a cell gets a leading `'` when (1) its first character is a control or format character (`\p{Cc}`,
   `\p{Cf}`: TAB, CR, LF, other C0/C1 controls, zero-width space, BOM, bidi marks), or (2) its first character after
-  any leading whitespace (ASCII or Unicode, e.g. U+3000) is `=` `+` `-` `@`, a full-width form (U+FF1D, U+FF0B,
+  the **whole** leading run of whitespace (ASCII or Unicode, e.g. NBSP, U+3000), controls and invisible format
+  characters, in any mix and order, is `=` `+` `-` `@`, a full-width form (U+FF1D, U+FF0B,
   U+FF0D, U+FF20) or a small form (U+FE66, U+FE62, U+FE63, U+FE6B). It applies to every cell, so holder names and
   ticket-type names alike. Every cell is still double-quoted with `"` doubled, records end in CRLF, column order is
   unchanged, and nothing else in the cell changes.
 - Verified: by automated tests that parse the exported CSV with a strict RFC 4180 parser
   (test/check-in.test.ts "guards formula prefixes behind whitespace or control characters and in full-width or small
-  forms"). Covered: 16 guarded holder names, 4 guarded ticket-type names, and ordinary text that must stay unchanged
-  (accents, CJK, `A = B`, `1+1`, a leading space, embedded newlines, quotes and commas).
+  forms"). Covered: 22 guarded holder names, 6 guarded ticket-type names, and ordinary text that must stay unchanged
+  (accents, CJK, `A = B`, `1+1`, `Ann-Marie`, `user@example`, a leading space, whitespace plus a zero-width space
+  before ordinary text, a marker after text, embedded newlines, quotes and commas).
+- Revised (2026-12-05): the first version skipped only whitespace before looking for a trigger, so a mixed run such as
+  space + zero-width space + `=` was not guarded. The guard now skips the whole leading run of whitespace, controls and
+  invisible format characters. Regression cases mix them before `=` `+` `@` and full-width forms, in holder names and
+  ticket-type names.
 - **Not verified**: opening the file in Microsoft Excel or Google Sheets. This environment has neither, so the
   behaviour of those apps comes from the OWASP guidance, not from a test run. Trade-off: text that really starts
   with `-` or `+` (e.g. `-5`) shows with a visible `'` in some viewers.
+
+## D-079 Inline expiry re-discovers under the ticket-type locks
+- Context: D-077 sizes inline expiry by the people already waiting, but read that count before taking the L3 locks.
+  A join (or several) committing between that read and the lock made the count stale: the request expired too few
+  holds, the new waiters took the released units (FIFO), and a buyer got a false `sold_out` or a joiner was admitted
+  although an overdue unit was still free.
+- Decision: after the L3 batch is locked, discovery runs again: the waiting counts on the requested types are exact
+  under their L3 locks (joins and promotions take them), and overdue holds are re-read with the clock after the lock.
+  If the new discovery finds a hold with a type outside the locked batch, `ROLLBACK TO SAVEPOINT` (taken just before
+  the L3 statement) releases those L3 locks, the batch is widened and locked again in one sorted statement, and
+  discovery repeats. Postgres releases locks taken after a savepoint when it is rolled back to, so no L3 lock is ever
+  taken out of order or after an L4 lock. At most 4 rounds; after that, holds with outside types are left to the
+  sweeper (≤ 1 s), as before. The L2 event lock, taken before the savepoint, stays held throughout.
+- Trade-off: one more discovery query (indexed, small) per order creation and waitlist join. The widening round runs
+  only when demand grew in the window and an overdue hold spans another type.
+- Tests: test/waitlist.test.ts "waitlist demand that grows while inline expiry waits for the type lock": a test
+  transaction holds the type's row lock while the request (buyer or joiner) queues on it, adds two waiters, then
+  releases it. Buyer → 201, both waiters promoted in `seq` order; joiner → 409 `not_sold_out`. A third case forces the
+  widening round with an overdue hold on two types. All check exact counters and zero deadlock retries.

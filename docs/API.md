@@ -700,7 +700,8 @@ order, case-insensitive headers), RFC 4180 quoting.
 `200`, `Content-Type: text/csv; charset=utf-8`, header `ticket_id,email,name,ticket_type,status,checked_in_at`,
 every ticket of the event in every status, oldest first. Every cell is double-quoted (`"` doubled), records end in
 CRLF. A cell is prefixed with `'` when it starts with a control or invisible format character (TAB, CR, LF, zero-width,
-BOM, bidi marks), or when its first character after leading whitespace is `=` `+` `-` `@` or a full-width/small form of
+BOM, bidi marks), or when its first character after the whole leading run of whitespace, controls and invisible
+characters is `=` `+` `-` `@` or a full-width/small form of
 them (`＝` `＋` `－` `＠` `﹦` `﹢` `﹣` `﹫`) (D-038, D-078). · `401` · `404`
 
 ### `PUT /api/orgs/{orgId}/events/{eventId}/cover` — owner, staff
