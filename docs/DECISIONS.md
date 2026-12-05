@@ -33,6 +33,10 @@ mentions CLAUDE.md as an allowed harness file), webhook features (lines 45–46,
 - Decision: `limit` default 50, max 100 (clamped), < 1 or non-integer → 400; opaque cursor = base64url of
   `(created_at, id, list-scope)` plus an HMAC. A bad signature, a cursor from another list, or garbage → 400.
   Order `created_at ASC, id ASC`.
+- Revised (2026-12-05, orgs slice review): a cursor is accepted only in the exact text the server issued. Both parts
+  must be canonical base64url (no padding, no `+`/`/`, re-encodes to itself) and the signature is compared as text,
+  not as decoded bytes. Node's base64url decoder ignores stray characters and the unused low bits of the last
+  character, so comparing bytes would have accepted strings the server never issued.
 
 ## D-004 Port 8080, `/api` prefix, health at `/api/health`
 - Context: SPEC:32–33. The harness scripts (`scripts/fresh-clone-check.sh`, `Makefile` `BASE_URL`) assume port
@@ -163,6 +167,23 @@ mentions CLAUDE.md as an allowed harness file), webhook features (lines 45–46,
 - Every membership change locks the **org row** `FOR UPDATE` (L1, D-049) and counts owners inside that transaction,
   so concurrent mutual demotions (SPEC:150) serialise and the second gets `last_owner`.
 - An owner removing or demoting themselves is allowed while another owner remains.
+- Revised (2026-12-05, orgs slice review): the caller's role is read before the lock (for the 403 in SPEC order) and
+  read again after it. Under the lock, PATCH/DELETE check in this order:
+  1. caller still a member, else 404 (SPEC:67);
+  2. target still a member, else 404;
+  3. caller still an owner, else 403;
+  4. last owner, else 409 `last_owner`.
+
+  One exception at step 3: if the caller was demoted **by the target**, and the change would leave no owner, the
+  answer is 409 `last_owner`. That is two owners demoting each other at once, where SPEC:150 wants the loser to get
+  409. To tell this apart, `memberships.role_changed_by` (migration 007) records who last changed each role. A
+  caller demoted by anyone else (themselves in a separate request, or a third owner) gets 403. A caller removed
+  while waiting gets 404, so two owners removing each other at once give 204 + 404. Tests hold the org lock from
+  a test transaction so each race outcome is deterministic.
+- `POST .../members` looks the user up by email only if the body is a valid email (else 400, as on register), and
+  creates the membership with `INSERT ... ON CONFLICT DO NOTHING`, so parallel adds of one user give one 201 and
+  409 `already_member` for the rest.
+- `GET /api/orgs` orders by the org's `created_at` (oldest first, as every list); members by membership `created_at`.
 
 ## D-020 Event `description` is optional
 - Default `""`, max 10,000 characters. `title` is required, 1–200 characters.

@@ -66,6 +66,7 @@ erDiagram
         uuid org_id PK,FK "ON DELETE CASCADE"
         uuid user_id PK,FK
         text role "CHECK in (owner, staff)"
+        uuid role_changed_by FK "nullable; who last changed role (D-019)"
         timestamptz created_at
     }
     events {

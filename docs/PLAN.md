@@ -37,7 +37,7 @@ attempts on a fresh email → exactly 10 × 401 and 10 × 429; 10 failures then 
 parallel attempts on two different emails don't block each other · logout 204 then same token 401 · other token still
 works · expired token (clock) 401 · tampered / `alg:none` token 401 · `/me` 200/401.
 
-### 2. `orgs` — orgs and members
+### 2. `orgs` — orgs and members ✅ done
 Tables: `orgs`, `memberships`.
 Tests: create 201 + creator owner · slug rules (2/3/40/41 chars, uppercase, underscore) · `slug_taken` · list only
 mine with role · non-member GET → 404 · members list · add member: 201, unknown email 404, already member 409 (both

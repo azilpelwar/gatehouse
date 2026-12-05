@@ -9,7 +9,8 @@ const wellFormed = (s: string) => !/\p{Cs}/u.test(s);
 const NOT_WELL_FORMED = 'must be valid Unicode text';
 
 // Field limits: SPEC:143 (password 10–1,024 chars), D-011 (email 254), D-013 (email stored trimmed), name 1–200.
-const email = z
+/** A well-formed email, trimmed (D-013). Also used where a user is looked up by email (add member). */
+export const email = z
   .string()
   .trim()
   .max(254, 'must be at most 254 characters')

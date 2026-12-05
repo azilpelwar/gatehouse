@@ -56,7 +56,8 @@ A member lacking the role gets 403 `forbidden`.
 ### Pagination (SPEC:86)
 
 Every list: `?limit=` (default 50, max 100; above 100 is clamped to 100; below 1 or not an integer → 400) and
-`?cursor=` (opaque, server-signed; anything the server didn't issue for this list → 400).
+`?cursor=` (opaque, server-signed; anything the server didn't issue for this list, including a re-encoded copy
+of a real cursor → 400, D-003).
 Response: `{"items": [...], "next_cursor": "<string>" | null}`. Items are ordered **oldest first**
 (`created_at ASC, id ASC`). `next_cursor` is null on the last page.
 
@@ -195,7 +196,13 @@ Every authenticated route returns 401 unless the token is an HS256 JWT signed by
 - `400 validation_error` · `401` · `409 slug_taken`
 
 ### `GET /api/orgs` — auth
-`200` paginated; items are `{org}` fields plus `"role": "owner" | "staff"` of the caller. Only orgs the caller belongs to.
+`200` paginated; items are `{org}` fields plus `"role": "owner" | "staff"` of the caller. Only orgs the caller belongs to,
+ordered by the org's `created_at` (oldest first).
+
+```json
+{"items": [{"id": "uuid", "name": "Acme Events", "slug": "acme-events", "created_at": "...", "role": "owner"}],
+ "next_cursor": null}
+```
 
 ### `GET /api/orgs/{orgId}` — member
 `200 {"org": {org}}` · `401` · `404` (non-member or unknown)
@@ -204,8 +211,8 @@ Every authenticated route returns 401 unless the token is an HS256 JWT signed by
 `200` paginated list of `{user, role}`, ordered by membership creation. · `401` · `404`
 
 ### `POST /api/orgs/{orgId}/members` — owner
-Body `email` (string), `role` (`"owner"` | `"staff"`).
-- `201 {"user": {user}, "role": "staff"}`
+Body `email` (string, valid email, ≤ 254 chars, matched case-insensitively), `role` (`"owner"` | `"staff"`), both required.
+- `201 {"user": {user}, "role": "staff"}` (the role that was sent)
 - Order: `401` → `404` (non-member caller) → `403 forbidden` (staff caller) → `400 validation_error` →
   `404 not_found` (no user with that email, case-insensitive) → `409 already_member` (whatever the role)
 
@@ -217,7 +224,12 @@ Body `role` (`"owner"` | `"staff"`).
 
 ### `DELETE /api/orgs/{orgId}/members/{userId}` — owner
 - `204`; owners may remove themselves if another owner remains
-- `401` → `404` → `403` → `409 last_owner`
+- `401` → `404` (caller not member, or target not a member) → `403` → `409 last_owner`
+
+When two owners demote each other at the same moment, one succeeds and the other gets `409 last_owner` (SPEC:150),
+not 403, even though it has just been demoted by that other owner. A caller demoted in any other way while their
+request waited (by themselves or a third owner) gets `403`; one *removed* while waiting gets `404` (SPEC:67), so two
+owners removing each other at once give one `204` and one `404` (D-019).
 
 ---
 

@@ -39,8 +39,16 @@ export function decodeCursor(secret: string, scope: string, raw: unknown): Curso
   if (typeof raw !== 'string' || raw.length > 512) throw invalid();
   const [payload, mac, extra] = raw.split('.');
   if (!payload || !mac || extra !== undefined) throw invalid();
-  const expected = sign(secret, scope, payload);
-  const given = Buffer.from(mac, 'base64url');
+  // Only canonical base64url, exactly as encodeCursor writes it: same alphabet, no padding, and the payload must
+  // re-encode to the same text (the signature check below covers the MAC the same way).
+  if (!/^[A-Za-z0-9_-]+$/.test(payload) || Buffer.from(payload, 'base64url').toString('base64url') !== payload) {
+    throw invalid();
+  }
+  // Compare the signature as the exact string we issued. Decoding it first would accept variants: Node's base64url
+  // decoder ignores stray characters ('!', '=') and the unused low bits of the last character, so several strings
+  // decode to the same bytes and a cursor the server never issued would pass.
+  const expected = Buffer.from(sign(secret, scope, payload).toString('base64url'));
+  const given = Buffer.from(mac);
   if (given.length !== expected.length || !timingSafeEqual(given, expected)) throw invalid();
   let decoded: unknown;
   try {

@@ -59,6 +59,19 @@ describe('cursors', () => {
     expect400(() => decodeCursor(SECRET, 'events:public', `${forged}.${mac}`));
   });
 
+  it('rejects variants of a real cursor that decode to the same signature bytes', () => {
+    const c = encodeCursor(SECRET, 'events:public', position);
+    const [payload, mac] = c.split('.') as [string, string];
+    // A 32-byte HMAC is 43 base64url chars; the last one carries 2 unused bits, so a neighbouring char decodes alike.
+    const B64URL = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+    const sibling = mac.slice(0, -1) + B64URL[B64URL.indexOf(mac.at(-1)!) ^ 1];
+    expect(Buffer.from(sibling, 'base64url').equals(Buffer.from(mac, 'base64url'))).toBe(true);
+    for (const variant of [`${mac}!`, `${mac}=`, ` ${mac}`, sibling]) {
+      expect400(() => decodeCursor(SECRET, 'events:public', `${payload}.${variant}`));
+    }
+    expect(decodeCursor(SECRET, 'events:public', c)).toEqual(position);
+  });
+
   it('rejects garbage', () => {
     for (const bad of ['', 'abc', 'a.b', 'a.b.c', 'x'.repeat(600), ['a', 'b']]) {
       expect400(() => decodeCursor(SECRET, 'events:public', bad));
