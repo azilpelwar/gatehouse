@@ -144,7 +144,8 @@ Step-by-step workflows live in `.claude/commands/<name>.md`:
 → `edge-cases` → `security-review` → `load-test` → `redteam` → `docs` → `ship`.
 Run `redteam` once mid-way too (after the core slices). `docs/harness/FAILURE-DRILL.md` lists what each step guards against. Plus `intervention` to log human step-ins.
 
-- Claude Code: run them as slash commands (`/slice auth`).
+- Claude Code: run them as slash commands (`/slice auth`). `/slice` fans independent tasks (migration, tests,
+  module code, API docs) out to parallel subagents; only the main agent runs tests, migrations and the DB.
 - Codex or any agent without these commands: when the human says "run the slice workflow for auth",
   open `.claude/commands/slice.md` and follow it exactly, treating `$ARGUMENTS` as "auth".
 - No stop hook outside Claude Code: run `make check` yourself before saying a task is done.

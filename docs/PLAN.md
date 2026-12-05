@@ -54,7 +54,7 @@ max_per_order 0/1/1000/1001, default 10) · `remaining` · quantity below sold+h
 extend) · public list only published, `?org=` unknown slug → empty list · public detail draft → 404 · staff can
 create/publish · non-member 404 · attendee (non-member) on org routes 404 · pagination over events.
 
-### 4. `webhooks` — registration, outbox, delivery worker, SSRF guard
+### 4. `webhooks` — registration, outbox, delivery worker, SSRF guard ✅ done
 Tables: `webhooks`, `webhook_events`, `webhook_deliveries`, `webhook_attempts`.
 Provides `emit(client, orgId, type, data)` used by later slices (writes event + fan-out rows in the caller's transaction).
 Tests: create 201 returns secret once, list hides secret · staff 403 · scheme `ftp:` 400 · `http://127.0.0.1`,

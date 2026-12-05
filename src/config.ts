@@ -53,6 +53,10 @@ export type Config = {
   orderHoldSeconds: number;
   webhookRetryBaseSeconds: number;
   webhookAllowedHosts: string[];
+  /** Not env vars: the delivery worker's knobs. Tests shorten them; SPEC:334 fixes the timeout at 5 s. */
+  webhookWorkerEnabled: boolean;
+  webhookPollIntervalMs: number;
+  webhookTimeoutMs: number;
 };
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
@@ -76,6 +80,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     orderHoldSeconds: e.ORDER_HOLD_SECONDS,
     webhookRetryBaseSeconds: e.WEBHOOK_RETRY_BASE_SECONDS,
     webhookAllowedHosts: e.WEBHOOK_ALLOWED_HOSTS,
+    webhookWorkerEnabled: true,
+    webhookPollIntervalMs: 250,
+    webhookTimeoutMs: 5_000,
   };
 }
 

@@ -182,23 +182,25 @@ erDiagram
         uuid id PK "= payload id"
         uuid org_id FK
         text type
-        jsonb payload "full body, fixed at emit time"
+        text body "exact JSON sent on every attempt, fixed at emit time"
         timestamptz created_at
     }
     webhook_deliveries {
         uuid id PK
         uuid webhook_id FK "UNIQUE (webhook_id, event_id)"
         uuid event_id FK
-        text status "CHECK in (pending, succeeded, failed)"
+        text status "CHECK in (pending, succeeded, failed, cancelled)"
         int attempts "0..5"
         timestamptz next_attempt_at "INDEX WHERE status = pending"
         timestamptz locked_until "nullable; worker lease"
+        uuid lease_token "nullable; only the lease holder records the attempt"
+        boolean in_flight "attempt started, outcome not yet saved (D-061)"
     }
     webhook_attempts {
         uuid id PK
         uuid delivery_id FK
         uuid webhook_id FK "INDEX (webhook_id, created_at, id)"
-        int attempt
+        int attempt "UNIQUE (delivery_id, attempt)"
         int status_code "nullable"
         text error "nullable, internal only"
         timestamptz created_at
@@ -236,7 +238,7 @@ is re-read and re-checked: never trust a value read before the lock.
 | L4 | `orders` rows, sorted by id | `FOR UPDATE` |
 | L5 | `tickets` rows, sorted by id | `FOR UPDATE` (or the conditional `UPDATE` itself) |
 | L6 | `waitlist_entries` (only while holding the type's L3 lock) | `FOR UPDATE` |
-| — | outbox inserts (`webhook_events`, `webhook_deliveries`), ledger inserts, `idempotency_keys` insert | no lock taken; last statements before commit |
+| — | outbox inserts (`webhook_events`, `webhook_deliveries`), ledger inserts, `idempotency_keys` insert | no lock taken; last statements before commit (`webhook_events` has no FK to `orgs` so its insert locks nothing at L1, D-060; the delivery FK only key-shares `webhooks` rows, which webhook delete never key-locks) |
 
 `order_items` is immutable after insert, so an operation can read an order's ticket types *before* locking (to
 know which L3 rows to take), then lock L3 → L4 and re-check the order's status.

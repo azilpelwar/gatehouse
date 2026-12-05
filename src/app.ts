@@ -12,6 +12,9 @@ import { authRoutes } from './modules/auth/routes.js';
 import { eventRoutes } from './modules/events/routes.js';
 import { healthRoutes } from './modules/health/routes.js';
 import { orgRoutes } from './modules/orgs/routes.js';
+import { webhookRoutes } from './modules/webhooks/routes.js';
+import { defaultResolver, type Resolver } from './modules/webhooks/ssrf.js';
+import { WebhookWorker } from './modules/webhooks/worker.js';
 import { auth } from './plugins/auth.js';
 import { bodyParser } from './plugins/body-parser.js';
 import { errorHandler, sendError, toAppError } from './plugins/error-handler.js';
@@ -23,6 +26,7 @@ declare module 'fastify' {
   interface FastifyInstance {
     config: Config;
     secrets: Secrets;
+    webhookWorker: WebhookWorker;
   }
 }
 
@@ -31,12 +35,15 @@ export type BuildAppOptions = {
   secrets?: Secrets;
   /** Tests only: capture log output to check that no secret is ever logged. */
   logStream?: NodeJS.WritableStream;
+  /** Tests only: DNS for the webhook SSRF guard, to simulate a host that changes what it resolves to. */
+  webhookResolver?: Resolver;
 };
 
 /** Builds the app with all plugins and routes. Does not listen: tests use app.inject(). */
 export async function buildApp(opts: BuildAppOptions = {}): Promise<FastifyInstance> {
   const config: Config = { ...defaultConfig, ...opts.config };
   const secrets = opts.secrets ?? (await loadSecrets(pool, config));
+  const resolve = opts.webhookResolver ?? defaultResolver;
 
   const app = Fastify({
     logger: {
@@ -94,9 +101,25 @@ export async function buildApp(opts: BuildAppOptions = {}): Promise<FastifyInsta
       await api.register(authRoutes);
       await api.register(orgRoutes);
       await api.register(eventRoutes);
+      await api.register(webhookRoutes(resolve));
     },
     { prefix: '/api' },
   );
+
+  // Delivery worker: runs while the app is up (after listen/ready), stops before the pool closes.
+  const webhookWorker = new WebhookWorker({
+    allowedHosts: config.webhookAllowedHosts,
+    resolve,
+    timeoutMs: config.webhookTimeoutMs,
+    retryBaseSeconds: config.webhookRetryBaseSeconds,
+    pollIntervalMs: config.webhookPollIntervalMs,
+    log: app.log,
+  });
+  app.decorate('webhookWorker', webhookWorker);
+  if (config.webhookWorkerEnabled) {
+    app.addHook('onReady', async () => webhookWorker.start());
+  }
+  app.addHook('onClose', async () => webhookWorker.stop());
 
   return app;
 }

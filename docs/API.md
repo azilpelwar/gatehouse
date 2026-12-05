@@ -338,14 +338,16 @@ Event types: `order.paid`, `order.refunded`, `ticket.checked_in`, `waitlist.prom
 | `events` | string[] | 1–5 items, each one of the five types; duplicates removed |
 
 - `201 {"webhook": {webhook}, "secret": "<64 hex chars>"}` — the only time the secret is returned
-- `401` → `404` → `403` → `400 validation_error` (bad scheme, blocked/unresolvable host, unknown event type)
+- `401` → `404` → `403` → `400 validation_error` (bad scheme, blocked/unresolvable host, unknown event type, or
+  the org already has 50 live webhooks)
 
 Blocked addresses (registration **and** each delivery): loopback (`127.0.0.0/8`, `::1`), unspecified (`0.0.0.0/8`,
 `::`), private (`10/8`, `172.16/12`, `192.168/16`, `fc00::/7`), link-local (`169.254/16`, `fe80::/10`, which
 covers `169.254.169.254`), CGNAT `100.64/10`, multicast/reserved, IPv4-mapped IPv6 forms of all of these, and the
 name `metadata.google.internal`. A host resolving to several addresses is blocked if **any** is blocked. Delivery
 connects to the vetted IP (no second DNS lookup) to stop DNS rebinding. `WEBHOOK_ALLOWED_HOSTS` hostnames
-(exact, case-insensitive) skip the check.
+(exact, case-insensitive) skip the check, and are accepted at registration without being resolved (the
+receiver may not be up yet). A host that doesn't resolve otherwise is `400`. The stored `url` is returned as sent.
 
 ### `GET /api/orgs/{orgId}/webhooks` — owner
 `200` paginated list of `{webhook}` (no secrets). · `401` → `404` → `403`
@@ -354,7 +356,8 @@ connects to the vetted IP (no second DNS lookup) to stop DNS rebinding. `WEBHOOK
 `204`; pending deliveries for it stop. · `401` → `404` → `403`
 
 ### `GET /api/orgs/{orgId}/webhooks/{webhookId}/deliveries` — owner
-`200` paginated list of attempts (`status_code` null when there was no response). · `401` → `404` → `403`
+`200` paginated list of attempts, oldest first (`status_code` null when there was no response). · `401` → `404` → `403`.
+A deleted webhook, an unknown id and another org's webhook are all `404`.
 
 ### Delivery
 - `POST <url>`, body `{"id": "<uuid, same on every retry>", "type": "order.paid", "created_at": "...", "data": {...}}`.
@@ -362,11 +365,21 @@ connects to the vetted IP (no second DNS lookup) to stop DNS rebinding. `WEBHOOK
   `X-Gatehouse-Signature: sha256=<hex HMAC-SHA256(secret, timestamp + "." + raw_body)>`.
 - `data` per type (D-033): `order.paid` → `{order}`; `order.refunded` → `{order, refund}`;
   `ticket.checked_in` → `{ticket}`; `waitlist.promoted` → `{order}`; `event.cancelled` → `{event}`.
-  Ticket objects in webhooks never contain `code`.
-- Success = 2xx within 5 s. Non-2xx, any 3xx (never followed), timeout or connection error = failure.
+  Ticket objects in webhooks never contain `code` (`emit` also drops any `code` key from `data` as a backstop).
+- Success = 2xx within 5 s of the attempt starting (DNS included). Non-2xx, any 3xx (never followed), timeout or connection error = failure.
   Max 5 attempts; after failed attempt *n* wait `WEBHOOK_RETRY_BASE_SECONDS × 2^(n−1)` s (2, 4, 8, 16 s by default).
 - Exactly one logical delivery per triggering action per webhook subscribed at that moment: events are written
   to an outbox in the same transaction as the action, and delivered by a background worker (survives restarts).
+  If the app dies after the receiver answered but before the attempt was recorded, that attempt is sent again with
+  the same `id`: receivers should de-duplicate on `id` (D-060).
+- An attempt blocked by the delivery-time address check is a failed attempt with `status_code: null` and is retried
+  on the normal schedule (the host may resolve publicly again). After `DELETE`, no further attempts are made
+  (an attempt already in flight at that moment still completes once and is not listed).
+- A receiver status outside 100–599 counts as no response (`status_code: null`).
+- One 5 s deadline covers the whole attempt: the delivery-time DNS check, connecting and the response headers.
+- If the app dies after sending but before saving the outcome, that attempt still appears in the deliveries list
+  with `status_code: null`, and the retry follows the normal schedule with the same `id` (D-061). A worker that dies
+  before sending uses up no attempt.
 
 ---
 

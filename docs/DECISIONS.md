@@ -511,3 +511,63 @@ mentions CLAUDE.md as an allowed harness file), webhook features (lines 45–46,
     in `test/events.test.ts` cover both commit orders and assert zero deadlock retries.
 - Trade-off: one extra indexed read per write; a member removal can wait behind an in-flight event write (milliseconds).
   Later org-scoped writes (orders by staff, check-in, refunds, webhooks) use the same helper.
+
+## D-060 Webhook outbox, worker and SSRF guard details (webhooks slice)
+- Context: SPEC:330–341 asks for exactly one logical delivery per action, even across restarts, signed retries with the
+  same `id`, a 5 s timeout, no redirects, and SSRF protection at registration and delivery.
+- Decision:
+  - **Outbox.** `emit(client, orgId, type, data)` runs in the action's transaction. It writes one `webhook_events`
+    row whose `body` column is the exact JSON to send (so every retry, and every retry after a restart, sends the same
+    bytes and `id`) plus one `webhook_deliveries` row per live subscribed webhook (`UNIQUE (webhook_id, event_id)`).
+    No subscribers → nothing written. Rolled-back action → nothing sent. `webhook_events.org_id` has **no FK** to
+    `orgs`: the FK check would key-share the org row after the action's membership lock, the reverse of member
+    removal (org → membership), and deadlock (found in review). Orgs are never deleted.
+  - **Worker.** In the API process, polling every 250 ms. It claims up to 20 due rows with `FOR UPDATE SKIP LOCKED`,
+    sets a 30 s lease (`locked_until` + a fresh `lease_token`), sends, and records the attempt only if it still holds
+    that lease token (D-061 for the attempt lifecycle and crash recovery). Several app instances can run at once. A crash mid-attempt lets the lease expire and the attempt
+    is retried with the same `id`, so delivery is at-least-once per attempt with one logical `id` per action; receivers
+    de-duplicate on `id`. That is the standard reading of "exactly one logical delivery".
+  - **Attempt counting** was first moved to claim time to stop endless re-sends (a receiver answering
+    `HTTP/1.1 999` made the attempt insert fail and the row was re-sent every 30 s). D-061 replaces that with a
+    persisted "started" state. Statuses outside 100–599 are recorded as `status_code: null`.
+  - **SSRF.** URL: `http`/`https`, no userinfo, ≤ 2,048 chars. Hosts are resolved and blocked if
+    **any** address is in the ranges listed in docs/API.md; IPv4-mapped IPv6 is unwrapped and checked as IPv4; NAT64,
+    6to4 and Teredo prefixes are blocked because they embed IPv4. Names `localhost`, `*.localhost`, `metadata`,
+    `metadata.google.internal` are blocked before DNS. Every delivery re-runs the check and connects to the vetted
+    address through a pinned `lookup` (no second DNS query); Host header, SNI and certificate checks still use the name.
+    `WEBHOOK_ALLOWED_HOSTS` entries match the URL's hostname exactly (lowercased) and skip the address check; they are
+    not resolved at registration.
+  - **DNS.** Public names resolve through c-ares (`dns.Resolver`, A + AAAA, 1 s × 2 tries), which doesn't use the
+    libuv threadpool that scrypt shares (D-057), so a slow DNS server can't stall login. Allowed hosts use the system
+    resolver (3 s timeout) because they are often container names only Docker DNS or /etc/hosts knows.
+  - **Cap.** At most 50 live webhooks per org; the 51st create is `400 validation_error` (the spec's error codes
+    have nothing closer). Counted under the org row `FOR NO KEY UPDATE`, which serialises creates without blocking
+    other writes' `FOR KEY SHARE`. Bounds the fan-out rows written inside each triggering transaction (SPEC:333).
+  - **Delete.** Soft delete. Pending deliveries become `cancelled` in the same transaction; a delivery fanned out by
+    an `emit` that raced the delete is cancelled by the worker instead of sent. Create/delete re-check the caller's
+    membership under lock (D-059).
+  - **Test knobs** (not env vars): `webhookWorkerEnabled`, `webhookPollIntervalMs`, `webhookTimeoutMs` (5,000 in
+    production) and an injectable DNS resolver, so tests run fast and can simulate DNS rebinding.
+- Trade-off: a receiver may see the same `id` twice after a crash. An attempt already in flight when `DELETE`
+  commits still goes out once (it is then not recorded). Worker polling adds two small indexed queries every 250 ms
+  per instance.
+
+## D-061 Webhook attempt history survives a worker crash
+- Context: a worker that dies after sending but before saving the outcome lost that attempt from the history. The
+  first fix (count attempts at claim time) also charged an attempt for claims that never sent anything.
+- Decision: three lease-guarded steps on `webhook_deliveries`:
+  1. **claim**: lease only. If the lease expires here, the claim was unused: no attempt is used, no history row is
+     written, and the same attempt number is sent later.
+  2. **markStarted**, just before the socket opens and after the URL/DNS check: `attempts = n`, `in_flight = true`,
+     and only while the lease is unexpired. If it fails (lease lost), nothing is sent.
+  3. **recordAttempt**: history row, `in_flight = false`, next state.
+  Each worker round first runs **recovery**: every `pending` row with `in_flight` and an expired lease gets the
+  history row for attempt *n* with `status_code: null` ("outcome unknown"), then the same next state as any failed
+  attempt: retry after `base × 2^(n−1)` s, or `failed` if *n* = 5. The retry is the same event (same `id`, same
+  bytes), so a receiver that did get the lost attempt sees a duplicate `id`. An attempt that fails before connecting
+  (blocked address, DNS past the deadline) is recorded directly without step 2.
+- Stale-lease protection: markStarted and recordAttempt both match the lease token, and recovery clears it, so a
+  worker that comes back after recovery can neither send nor record. `UNIQUE (delivery_id, attempt)` makes recovery
+  and a late record unable to both write attempt *n*.
+- Trade-off: a claim that keeps dying before step 2 (a bug, not a receiver) is claimed again forever, but sends
+  nothing. Recovery runs before every claim: one indexed query per round.
