@@ -589,17 +589,20 @@ ARCHITECTURE "Lock order").
 
 ### `POST /api/orgs/{orgId}/orders/{orderId}/refunds` — owner, or lead of the order's event (CR-1)
 CR-1: staff in a team who don't cover the order's event → 404. Staff who can see it but don't lead it → 403.
-Header `Idempotency-Key` (same rules as orders). Body `ticket_ids`: 1–1,000 strings, duplicates removed.
+Header `Idempotency-Key` (same rules as orders). Body `ticket_ids`: at least 1 string (each ≤ 100 chars), duplicates
+removed, no count cap: the 100 KB body limit allows about 2,500 ids (D-075).
 Same per-key advisory lock as orders, with scope `refund` (D-031).
 1. `401` → `404` (non-member, or order not for this org's events) → `403` (staff). Access checks always apply,
-   on replays too (authorisation can change; a demoted owner can't replay a refund).
+   on replays too (authorisation can change; a demoted owner can't replay a refund). They run once without locks and
+   again after the key lock, before any stored response is returned, under the event and membership locks (D-076):
+   a request that queued on its key while the caller lost access gets 404 (event no longer visible) or 403.
 2. **Stored key found** → `400` (key or body shape) → `409 idempotency_conflict` if the hash differs → otherwise
    the stored `201` body. Order state and ticket states are **not** re-checked: a replay after the order became
    `refunded` still returns the original 201.
 3. No stored key → `400 validation_error` (any ticket id not a ticket of this order) → `409 invalid_order_state`
    (order not `paid` / `partially_refunded`) → `409 already_refunded` (a ticket already void) →
    `409 ticket_checked_in` (a ticket checked in). Nothing is refunded if any check fails.
-- Success `201 {"refund": {refund}, "order": {order}}`: amount = sum of those tickets' prices (can be **0** for
+- Success `201 {"refund": {refund}, "order": {order}}` (`refund.ticket_ids` lower-cased, deduplicated, sorted, D-073): amount = sum of those tickets' prices (can be **0** for
   free tickets, D-048); tickets → `void`; inventory released (waitlist first, D-036); order → `refunded` if all its
   tickets are void else `partially_refunded`; exactly one `refund` ledger entry (0-cent entries included);
   `order.refunded` fires.
@@ -661,7 +664,8 @@ T's row lock:
   event start: pay checks only status and `expires_at` (SPEC:226, 232), not the sales window.
 - Timing: cancel and refund promote synchronously, so the promoted order exists when the response returns. Expiry
   promotes within 2 s of `expires_at` (sweeper interval 1 s), and also immediately when an order or waitlist request
-  touches that ticket type.
+  touches that ticket type, even if that request is then rejected (e.g. `sold_out`): the expiry and promotion are
+  committed on their own (D-072).
 
 **Join / leave / me vs. promotion:** join, leave and promotion all take T's row lock, so a user who leaves at the same
 moment as a promotion is either promoted (and not on the list) or gone (and the next person is promoted). Never both.
@@ -675,8 +679,8 @@ CR-1: every route here takes an event, so staff in a team get 404 for events the
 ### `POST /api/orgs/{orgId}/events/{eventId}/check-in` — owner, staff
 Body `code` (string, 1–200 chars).
 - `200 {"ticket": {ticket}}` with `status: "checked_in"`, `checked_in_at` set; `ticket.checked_in` fires
-- `401` → `404` (org/event, or unknown code, or code for another event) → `400` → `409 ticket_void` →
-  `409 already_checked_in`. Concurrent scans of one code: exactly one 200.
+- `401` → `404` (org/event, team visibility) → `400` (body) → `404` (unknown code, or code for another event) →
+  `409 ticket_void` → `409 already_checked_in` (D-074). Response tickets and the webhook carry no `code`. Concurrent scans of one code: exactly one 200.
 
 ### `GET /api/orgs/{orgId}/events/{eventId}/attendees` — owner, staff
 `200` paginated list of tickets (all statuses, no `code`). `?q=` (≤ 200 chars): case-insensitive substring of
@@ -694,8 +698,10 @@ order, case-insensitive headers), RFC 4180 quoting.
 
 ### `GET /api/orgs/{orgId}/events/{eventId}/attendees.csv` — owner, staff
 `200`, `Content-Type: text/csv; charset=utf-8`, header `ticket_id,email,name,ticket_type,status,checked_in_at`,
-every ticket of the event in every status, oldest first. Cells starting with `=`, `+`, `-`, `@`, tab or CR are
-prefixed with `'`; every cell is quoted (D-038). · `401` · `404`
+every ticket of the event in every status, oldest first. Every cell is double-quoted (`"` doubled), records end in
+CRLF. A cell is prefixed with `'` when it starts with a control or invisible format character (TAB, CR, LF, zero-width,
+BOM, bidi marks), or when its first character after leading whitespace is `=` `+` `-` `@` or a full-width/small form of
+them (`＝` `＋` `－` `＠` `﹦` `﹢` `﹣` `﹫`) (D-038, D-078). · `401` · `404`
 
 ### `PUT /api/orgs/{orgId}/events/{eventId}/cover` — owner, staff
 `multipart/form-data`, field `file`. Type sniffed from magic bytes only (PNG `89 50 4E 47 0D 0A 1A 0A`, JPEG `FF D8 FF`).

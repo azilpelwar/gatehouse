@@ -9,12 +9,16 @@ import { pool } from './db/pool.js';
 import { loadSecrets, type Secrets } from './db/secrets.js';
 import { errors } from './lib/errors.js';
 import { authRoutes } from './modules/auth/routes.js';
+import { checkInRoutes } from './modules/checkin/routes.js';
+import { eventCancelRoutes } from './modules/event-cancel/routes.js';
 import { eventRoutes } from './modules/events/routes.js';
 import { healthRoutes } from './modules/health/routes.js';
 import { orderRoutes } from './modules/orders/routes.js';
 import { OrderSweeper } from './modules/orders/sweeper.js';
 import { orgRoutes } from './modules/orgs/routes.js';
+import { refundRoutes } from './modules/refunds/routes.js';
 import { teamRoutes } from './modules/teams/routes.js';
+import { waitlistRoutes } from './modules/waitlist/routes.js';
 import { webhookRoutes } from './modules/webhooks/routes.js';
 import { defaultResolver, type Resolver } from './modules/webhooks/ssrf.js';
 import { WebhookWorker } from './modules/webhooks/worker.js';
@@ -107,6 +111,10 @@ export async function buildApp(opts: BuildAppOptions = {}): Promise<FastifyInsta
       await api.register(teamRoutes);
       await api.register(eventRoutes);
       await api.register(orderRoutes);
+      await api.register(waitlistRoutes);
+      await api.register(checkInRoutes);
+      await api.register(refundRoutes);
+      await api.register(eventCancelRoutes);
       await api.register(webhookRoutes(resolve));
     },
     { prefix: '/api' },
@@ -128,7 +136,11 @@ export async function buildApp(opts: BuildAppOptions = {}): Promise<FastifyInsta
   app.addHook('onClose', async () => webhookWorker.stop());
 
   // Expiry sweeper (docs/API.md "Expiry"): marks overdue pending orders expired and releases their units.
-  const orderSweeper = new OrderSweeper({ intervalMs: config.orderSweepIntervalMs, log: app.log });
+  const orderSweeper = new OrderSweeper({
+    intervalMs: config.orderSweepIntervalMs,
+    holdSeconds: config.orderHoldSeconds,
+    log: app.log,
+  });
   app.decorate('orderSweeper', orderSweeper);
   if (config.orderSweeperEnabled) {
     app.addHook('onReady', async () => orderSweeper.start());

@@ -25,18 +25,27 @@ export function transactionRetryCount(): number {
 }
 
 /**
+ * Return this from a `withTransaction` callback to COMMIT what the transaction did so far and then throw `error`.
+ * For requests rejected after inline expiry (D-053): the expiry and the waitlist promotions it caused are kept even
+ * though the request fails. Only return it when the transaction has written nothing else.
+ */
+export class CommitThenThrow {
+  constructor(readonly error: unknown) {}
+}
+
+/**
  * Runs fn inside BEGIN/COMMIT on one client. Use only the given client inside fn.
  * Retries on deadlock/serialization failure as a safety net (D-049). Always releases the client.
  */
-export async function withTransaction<T>(fn: (client: pg.PoolClient) => Promise<T>): Promise<T> {
+export async function withTransaction<T>(fn: (client: pg.PoolClient) => Promise<T | CommitThenThrow>): Promise<T> {
   for (let attempt = 0; ; attempt++) {
     const client = await pool.connect();
     let broken = false;
+    let result: T | CommitThenThrow;
     try {
       await client.query('BEGIN');
-      const result = await fn(client);
+      result = await fn(client);
       await client.query('COMMIT');
-      return result;
     } catch (err) {
       try {
         await client.query('ROLLBACK');
@@ -53,6 +62,8 @@ export async function withTransaction<T>(fn: (client: pg.PoolClient) => Promise<
     } finally {
       client.release(broken);
     }
+    if (result instanceof CommitThenThrow) throw result.error;
+    return result;
   }
 }
 

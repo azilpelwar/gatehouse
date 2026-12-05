@@ -271,7 +271,8 @@ sorted batch. Releasing an order touches *all* of that order's ticket types, so 
 an order must include all of that order's types in its L3 batch.
 
 **Inline expiry, two phases** (create order, waitlist join, CSV import; D-053):
-1. *Discover, no locks*: per requested type, up to the requested quantity (bounded by the request: Σ requested units, D-070), find `pending` orders with `expires_at <= clock_timestamp()` that have an item in the
+1. *Discover, no locks*: per requested type, up to the requested quantity **plus the number of people already waiting on
+   that type** (released units go to them first; D-070, D-077), find `pending` orders with `expires_at <= clock_timestamp()` that have an item in the
    requested types, and read **all** ticket types of those orders from `order_items`.
 2. *Lock*: L3 on `requested ∪ discovered` types, sorted by id, in one statement; then L4 on the discovered orders,
    sorted by id.
@@ -288,12 +289,12 @@ an order must include all of that order's types in its L3 batch.
 | Create order | L0 key → L2 event share → L3 requested ∪ types of overdue orders → L4 overdue orders (inline expiry) → insert order |
 | Pay | L2 event share → L3 **all** the order's types → L4 order → insert tickets, ledger, outbox |
 | Buyer cancel / expiry sweep (per order) | L2 share → L3 **all** the order's types → L4 order → release + promote (L6) |
-| Refund | L0 key → L2 share → L3 **all** the order's types → L4 order → L5 tickets → release + promote (L6) |
-| Event cancel | L2 event **update** → L3 all its types → L4 all its orders → L5 all its tickets → delete L6 |
+| Refund | L0 key → L2 share → L2m → L2c (staff) → L3 **all** the order's types → L4 order → L5 tickets → release + promote (L6) |
+| Event cancel | L2 event **update** → L2m → L3 all its types → L4 all its orders → L5 all its tickets → delete L6 |
 | Event create | L1 org `FOR KEY SHARE` (the lock its FK check needs, taken first) → L2m → L2c (staff, with `team_id`) → insert |
 | Ticket type create / PATCH | L2 share (status check) → L2m → L2c (staff) → L3 the type (PATCH) |
 | Event PATCH / publish | L2 update → L2m → L2c (staff; plus the new team's path on a team change) |
-| Check-in | L2 share → L5 `UPDATE tickets ... WHERE code=$1 AND event_id=$2 AND status='valid'` |
+| Check-in | L2 share → L2m → L2c (staff) → L5 `UPDATE tickets ... WHERE code=$1 AND event_id=$2 AND status='valid'` |
 | CSV import | L2 share → L3 named types ∪ types of overdue orders → L4 overdue orders (inline expiry) → insert comp tickets |
 | Waitlist join | L2 share → L3 type ∪ types of overdue orders → L4 overdue orders (inline expiry) → L6 |
 | Waitlist leave | L2 share → L3 type → L6 |

@@ -114,7 +114,7 @@ export function resolveTimes(zoneInput: string, startsLocal: string, endsLocal: 
  * CR-1: the caller's team access is re-read under that membership lock (team membership changes take it FOR NO KEY
  * UPDATE, D-064) and checked against the event's team as locked: an event they don't cover is 404 (rule 8).
  */
-async function lockEventAsMember(
+export async function lockEventAsMember(
   client: pg.PoolClient,
   caller: OrgMember,
   eventId: string,

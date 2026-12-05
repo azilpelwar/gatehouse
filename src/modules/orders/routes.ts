@@ -64,7 +64,7 @@ export async function orderRoutes(app: FastifyInstance) {
   // No body: anything sent is ignored (D-050).
   app.post('/orders/:orderId/cancel', authed, async (request) => {
     const orderId = parseId((request.params as { orderId?: unknown }).orderId, 'Order');
-    return { order: await service.cancelOrder(request.user.sub, orderId) };
+    return { order: await service.cancelOrder(request.user.sub, orderId, app.config.orderHoldSeconds) };
   });
 
   app.get('/orders/:orderId', authed, async (request) => {

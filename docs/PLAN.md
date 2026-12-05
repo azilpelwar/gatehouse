@@ -105,7 +105,7 @@ order → 403, stranger 404 · card number absent from logs and DB · `/me/ticke
 - [CR-1.28b] `order.paid` emitted with the order's event id (a lead of that event's team receives it, others don't).
 - [CR-1.30] `/me/tickets` and the buyer's own order are unaffected by the buyer's team memberships.
 
-### 7. `refunds` — refunds and ledger endpoint
+### 7. `refunds` — refunds and ledger endpoint ✅ done
 Tables: `refunds`, `refund_tickets`.
 Tests: partial refund 201 → `partially_refunded`, then the rest → `refunded` · amount = ticket prices ·
 **zero-cent refunds (D-048)**: refund a free paid order → 201, `refund.amount_cents` 0, exactly one `refund` ledger
@@ -124,7 +124,7 @@ storm → `gross_cents` = Σ ever-paid order totals, `refunded_cents` = Σ refun
   (on every page, same snapshot); staff who lead nothing → 403. Moving an event to another team moves its entries.
 - [CR-1.28b] `order.refunded` emitted with the event id.
 
-### 8. `waitlist` — join, leave, position, promotion
+### 8. `waitlist` — join, leave, position, promotion ✅ done
 Tables: `waitlist_entries`.
 Tests (contract in API.md "Waitlist contract"): join when remaining 0 → position 1, 2, 3 · remaining > 0 → 409
 `not_sold_out` · twice → 409 · started event 409 `sales_closed` · draft event 404 · type of another event 404 · leave
@@ -140,7 +140,7 @@ list empty (a buyer racing the release gets `sold_out` while anyone waits) · **
 positions exactly 1..50; a leave racing a promotion → user either promoted or gone, never both, and nobody skipped.
 - [CR-1.28b] `waitlist.promoted` emitted with the event id. [CR-1.30] Waitlist routes are public: teams don't apply.
 
-### 9. `event-cancel` — cancel an event
+### 9. `event-cancel` — cancel an event ✅ done
 Tests: owner 200, staff 403 · cancel draft OK · all non-void tickets void incl. checked-in · paid orders refunded with
 ledger entries + `order.refunded` per order · partially_refunded order refunds only remaining tickets · **free paid
 order (D-037, D-048)** → `refunded`, one 0-cent refund + one 0-cent ledger entry + `order.refunded`; summary unchanged ·
@@ -151,7 +151,7 @@ edit/publish/add ticket type/orders after → 409 `event_cancelled` / 404 public
 - [CR-1.24] Staff in a team who can't see the event → 404 (before 403); others staff → 403.
 - [CR-1.28b] `event.cancelled` and each `order.refunded` emitted with the event id.
 
-### 10. `check-in` — check-in, attendees, CSV export
+### 10. `check-in` — check-in, attendees, CSV export ✅ done
 Tests: valid → 200 checked_in + `checked_in_at` + `ticket.checked_in` emitted · second → 409 `already_checked_in` ·
 void → 409 `ticket_void` · unknown code / other event's code → 404 · **concurrency**: 20 parallel scans → exactly one
 200 · attendees list all statuses, no codes · `?q=` case-insensitive on name/email, `%` and `_` literal · export header
@@ -166,6 +166,9 @@ Tests: 3 valid rows → imported 3, comps with order_id null, no ledger, `remain
 → 400 · 1,048,577-byte file → 413 · 1,001 rows → 413 (1,000 OK) · valid rows exceed remaining → 409 `sold_out`, nothing
 created · BOM and quoted fields · cancelled event 409 · staff allowed, non-member 404.
 - [CR-1.22] Import on an event the caller doesn't cover → 404 before the multipart is read (before 413/400).
+- Comps must raise `sold_count` (`addSold`): event cancel (slice 9) lowers `sold_count` for every voided comp, so
+  without it a cancel with comps would fail `CHECK (sold_count >= 0)`. Add a cancel test with imported comps here
+  (comps void, `sold_count` back to its earlier value, no refund or ledger entry).
 
 ### 12. `covers` — upload and serve
 Tables: `event_covers`.
@@ -246,17 +249,17 @@ Addenda will arrive mid-event (SPEC:17): handle each with `/change-request`.
 | CR-1.18 | Rules 2–4, 6–8 on event routes and the org event list (404, filtered) | 3 | ✅ |
 | CR-1.19 | Staff who leave their last team see every event again | 2b + 3 | ✅ |
 | CR-1.20 | Rule 8 on orders (detail, pay/cancel 404, org orders list) | 5 orders, 6 payments | ✅ |
-| CR-1.21 | Rule 8 on check-in, attendees, CSV export | 10 check-in | ⬜ |
+| CR-1.21 | Rule 8 on check-in, attendees, CSV export | 10 check-in | ✅ |
 | CR-1.22 | Rule 8 on CSV import | 11 csv-import | ⬜ |
 | CR-1.23 | Rule 8 on covers | 12 covers | ⬜ |
-| CR-1.24 | Rule 8 on event cancel | 9 event-cancel | ⬜ |
-| CR-1.25 | Leads refund orders of events they lead | 7 refunds | ⬜ |
-| CR-1.26 | Leads read the ledger: only led events' entries; `summary` over the same | 7 refunds | ⬜ |
+| CR-1.24 | Rule 8 on event cancel | 9 event-cancel | ✅ |
+| CR-1.25 | Leads refund orders of events they lead | 7 refunds | ✅ |
+| CR-1.26 | Leads read the ledger: only led events' entries; `summary` over the same | 7 refunds | ✅ |
 | CR-1.27 | Leads create/list/delete their own webhooks; owners see all; others 403 | 4 webhooks | ✅ |
 | CR-1.28a | Lead webhook receives only events the lead leads at fire time (`emit` filter) | 4 webhooks | ✅ |
-| CR-1.28b | Every emitting action passes its event id to `emit` | 5 ✅, 6 ✅, 7, 8, 9, 10 | ⬜ |
+| CR-1.28b | Every emitting action passes its event id to `emit` | 5 ✅, 6 ✅, 7 ✅, 8 ✅, 9 ✅, 10 ✅ | ✅ |
 | CR-1.29 | Lead removed from team keeps webhooks, which receive nothing until they lead again | 4 webhooks | ✅ |
-| CR-1.30 | Public routes and buyers' own orders/tickets unaffected (rule 9) | 3 ✅, 5 ✅, 6 ✅, 8 | ⬜ |
+| CR-1.30 | Public routes and buyers' own orders/tickets unaffected (rule 9) | 3 ✅, 5 ✅, 6 ✅, 8 ✅ | ✅ |
 | CR-1.32 | Body references checked (404 → 403) before unrelated field 400s | 2b, 3 | ✅ |
 | CR-1.33 | Team moves vs event writes: move first → write 404; write first → move waits | 2b, 3 | ✅ |
 | CR-1.31 | Data from before CR-1 (no team, org-wide webhooks) reads, lists, updates, receives | 3, 4 | ✅ |
@@ -294,19 +297,19 @@ manager scope, `emit` filter) → `test/teams.test.ts`; `EVENT_KEYS` in `test/ev
 - [x] CR-1.18 visibility — 3 — test/teams.test.ts:"a member of Toronto > Music sees no-team and Music events only; the rest are 404 on every event route", "a member of Toronto covers the whole subtree; access never flows up or sideways", "staff in no team see every event; owners see everything whatever their teams", "a staff member's write waiting on the event lock re-checks their teams: added to a team meanwhile → 404"
 - [x] CR-1.19 last team → full access — 3 — test/teams.test.ts:"a staff member removed from their last team sees every event again (rule 3)"
 - [x] CR-1.20 orders rule 8 — slices 5 and 6 — test/orders.test.ts covers detail, cancel and org list. test/payments.test.ts covers 404 and 403 for pay by non-buyers.
-- [ ] CR-1.21 check-in/attendees/CSV rule 8 — slice 10 — test/check-in.test.ts (to write)
+- [x] CR-1.21 check-in/attendees/CSV rule 8 — slice 10 — test/check-in.test.ts:"returns 404 to staff who do not cover the event (check-in before the code lookup); covering staff work as before"
 - [ ] CR-1.22 CSV import rule 8 — slice 11 — test/csv-import.test.ts (to write)
 - [ ] CR-1.23 covers rule 8 — slice 12 — test/covers.test.ts (to write)
-- [ ] CR-1.24 event cancel rule 8 — slice 9 — test/event-cancel.test.ts (to write)
-- [ ] CR-1.25 lead refunds — slice 7 — test/refunds.test.ts (to write)
-- [ ] CR-1.26 lead ledger — slice 7 — test/refunds.test.ts (to write)
+- [x] CR-1.24 event cancel rule 8 — slice 9 — test/event-cancel.test.ts:"[CR-1.24] staff in a team that does not cover the event → 404; staff who can see it → 403"
+- [x] CR-1.25 lead refunds — slice 7 — test/refunds.test.ts:"owner and leads of the event's team or an ancestor refund; others get 403, or 404 if they can't see it", "a lead removed from their team gets 403, also when replaying their own refund"
+- [x] CR-1.26 lead ledger — slice 7 — test/refunds.test.ts:"a lead sees only entries of events they lead, with the summary over exactly those; moving an event moves them [CR-1.26]"
 - [x] CR-1.27 lead webhook management — 4 — test/teams.test.ts:"a lead creates, lists and deletes only their own webhooks; owners see all; others 403"
 - [x] CR-1.28a lead webhook fan-out — 4 — test/teams.test.ts:"a lead's webhook receives only events they lead at fire time; owner webhooks receive everything"
 - [x] CR-1.28b orders and payments pass event id — slices 5 and 6 — test/orders.test.ts and test/payments.test.ts verify event-specific fan-out on free orders and paid orders.
-- [ ] CR-1.28b remaining emitters pass event id — slices 7–10.
+- [x] CR-1.28b remaining emitters pass event id — slices 7–10 — test/refunds.test.ts:"order.refunded reaches the owner's webhook and leads of the order's event only [CR-1.28b]", test/waitlist.test.ts:"[CR-1.28b] waitlist.promoted on a Music event reaches the owner's and the Music lead's webhooks, not the Sports lead's", test/event-cancel.test.ts:"[CR-1.28b] event.cancelled and order.refunded reach the owner and the event's team lead, not another team's lead", test/check-in.test.ts:"emits ticket.checked_in for the event: the owner and the event's lead receive it, another team's lead does not"
 - [x] CR-1.29 removed lead keeps webhooks — 4 — test/teams.test.ts:"a lead removed from their team keeps the webhook, which receives nothing until they lead again"
 - [x] CR-1.30 buyer and holder access — slices 5 and 6 — test/orders.test.ts and test/payments.test.ts verify buyers can order, pay, and view their own orders and tickets across teams.
-- [ ] CR-1.30 rule 9 on the waitlist — slice 8.
+- [x] CR-1.30 rule 9 on the waitlist — slice 8 — test/waitlist.test.ts:"[CR-1.30] a Music member joins, reads and leaves the waitlist of a Sports event (public routes)", "[CR-1.30] a Music member on a Sports waitlist is promoted like any buyer"
 - [x] CR-1.31 old data — 3, 4 — test/teams.test.ts:"events and webhooks inserted without the new columns still read, list, update and receive"
 - [x] CR-1.32 reference 404/403 before unrelated 400s (D-062, review fix) — 2b, 3 — test/teams.test.ts:"precedence: references are checked before unrelated field validation (D-062)" (7 tests)
 - [x] CR-1.33 team moves ordered with hierarchy-dependent event writes, L2c (D-064, review fix) — 2b, 3 — test/teams.test.ts:"move takes effect first: the overlapping write gets 404 and the event is unchanged", "write takes effect first: the move waits for it, then follows; another org stays responsive"
@@ -346,6 +349,7 @@ manager scope, `emit` filter) → `test/teams.test.ts`; `EVENT_KEYS` in `test/ev
 | Replays failing after rules change | idempotency checked after business rules (D-031) | key lookup under advisory lock first; replay tests |
 | Parallel password guessing | count-then-insert race (D-015) | per-email advisory lock across count, verify and insert |
 | 0-cent refund hits a CHECK → 500 | ledger `amount > 0` (D-048) | `>= 0` for refunds; tests |
+| Event cancel on a very large event holds the event lock long | cancel refunds order by order (~8 statements each) under L2 FOR UPDATE, so purchases, pay and check-in for that event wait | accepted (one-off action; the 5 s timeout is per statement, not per transaction); `/load-test`: time a cancel of an event with 10,000 tickets, batch the refunds if it is slow |
 
 ## Trap list
 

@@ -343,7 +343,7 @@ mentions CLAUDE.md as an allowed harness file), webhook features (lines 45–46,
   `ILIKE`.
 
 ## D-042 Refund input
-- `ticket_ids` 1–1,000, duplicates removed. Any id not belonging to this order (malformed included) → 400. That
+- `ticket_ids`: at least 1, duplicates removed, no count cap (revised by D-075; the first plan said 1–1,000). Any id not belonging to this order (malformed included) → 400. That
   check comes before order state (SPEC:69 puts 400 before 409). Among ticket 409s: `already_refunded` then
   `ticket_checked_in`.
 
@@ -758,3 +758,90 @@ mentions CLAUDE.md as an allowed harness file), webhook features (lines 45–46,
   order of that size, and then one request writes that many tickets (in 1,000-row chunks) and a large stored replay
   body. Paid orders write no tickets at creation. **Flagged for the human**: if that is not acceptable, the
   conventional fix is a limit on ticket types per event at creation time (organiser-side), not a purchase-side cap.
+
+## D-072 A request rejected after inline expiry still commits the expiry (and its promotions)
+- Context: order creation and waitlist join expire overdue holds inline (D-053) inside their own transaction. When the
+  request then fails (`sold_out`, `sales_closed`, `max_per_order_exceeded` under the lock, `not_sold_out`,
+  `already_on_waitlist`), the rollback also undid the expiry and the waitlist promotions it caused. With a waitlist
+  this is the normal case: a released unit goes to the person waiting, so the buyer who triggered the expiry gets
+  `sold_out` (SPEC:274). The promotion then waited for the sweeper instead of happening "immediately when an order or
+  waitlist request touches that ticket type" (docs/API.md "Waitlist contract").
+- Decision: `withTransaction` accepts a returned `CommitThenThrow(error)`. The transaction commits, then the error is
+  thrown. `createOrder` and waitlist `join` return it only for rejections made after inline expiry and before their
+  own writes, so the commit holds nothing but the expiry, the released holds and the promotions. The idempotency key
+  is not stored (a failed request still doesn't use up its key, SPEC:220).
+- Trade-off: a failed request can change state (expire someone else's overdue hold). That state change is the one the
+  sweeper would make within 1 s anyway, under the same locks and checks.
+
+## D-073 Refund details: ticket order, lead access under lock, ledger cursor
+- `refund.ticket_ids` is the request's ids lower-cased, deduplicated and sorted ascending, as the request hash uses.
+- Refund access (owner, or lead of the order's event, CR-1.25) is checked twice: without locks in the route (fast
+  404/403), and again inside the transaction under the locks, for replays too (D-076).
+- The ledger cursor is scoped to the org, not the caller: it carries only a position, and the filter (whole org or the
+  lead's events) is recomputed from the caller on every page.
+- Event cancellation reuses the same `applyRefund` (src/modules/refunds/core.ts), so cancellation refunds and owner
+  refunds write identical refund, ledger and webhook records (D-037). Voiding a checked-in ticket clears
+  `checked_in_at` (the `tickets_checked_in_at_matches` constraint).
+
+## D-074 Check-in precedence for the code
+- docs/API.md lists "unknown code" under 404 before 400. A code can't be looked up from an invalid body, so the order
+  is: 401 → 404 (org, event, team visibility) → 400 (body) → 404 (unknown code or another event's code) → 409
+  `ticket_void` → 409 `already_checked_in`. The event checks still come before the body (SPEC:69).
+
+## D-075 No count cap on refund `ticket_ids`
+- Context: the first plan capped `ticket_ids` at 1,000 (D-042). SPEC:253–259 sets no cap, so a valid refund of
+  1,001 tickets of one order (possible with several ticket types) was rejected with 400.
+- Decision: no count limit. The 100 KB JSON body limit (D-011) bounds the list at about 2,500 UUIDs. Each id is still
+  a string of at most 100 characters without NUL, the body stays strict, and at least one id is required. The tickets
+  are locked in one sorted `SELECT ... FOR UPDATE`, and voiding, `sold_count`, the refund row, its tickets and the one
+  ledger entry are each a single batched statement in the same transaction.
+- Test: test/refunds.test.ts "refunds 1,001 tickets of one order in one request: exact amount, stock released, one
+  ledger entry, replay".
+
+## D-076 Refund replays are re-authorised under the key lock
+- Context: refund access was re-checked under locks only on the normal path. A replay checked access without locks in
+  the route, then queued on its key lock (L0). If the caller lost lead access meanwhile, the replay still returned the
+  stored 201. D-031 says access is a security boundary that applies to replays too.
+- Decision: right after the L0 key lock and **before** the stored-key lookup, the refund takes the event lock (L2
+  share), the caller's membership lock (L2m) and, for staff, the event team's path (L2c), re-reads the caller's team
+  access, and applies Addendum A: 404 if they can't see the event (or left the org), 403 if they can see it but are
+  neither owner nor a lead of its team. Only then is a stored response returned. Order state, ticket states and the
+  rest of the request are still not re-checked on a replay (D-031). The lock order is unchanged: L0 → L2 → L2m → L2c,
+  then L3 and below on the normal path only.
+- Test: test/refunds.test.ts "a replay queued on its key while the lead loses access" (403 and 404 cases) holds the
+  key lock in a test transaction, waits until the replay is queued on it, revokes access through the API, releases
+  the lock, and checks there is no new refund, ledger entry, webhook event or key row and zero deadlock retries.
+
+## D-077 Inline expiry is sized by the request plus the people already waiting
+- Context: inline expiry (D-053) discovered up to the request's own need in overdue holds (join: 1). Released units
+  go to the waitlist first (D-036). With two overdue one-unit holds and one waiter, a join expired one hold, the
+  waiter took that unit, and the join succeeded although the second overdue unit was really free (should be 409
+  `not_sold_out`). For the same reason a buyer got a false `sold_out`.
+- Decision: phase 1 also reads, without locks, how many people wait on each requested type, and discovers up to
+  `need + waiting` overdue holds for that type (at most that many overall). Locks, their order (L2 → L3 sorted → L4
+  sorted → L6) and FIFO promotion are unchanged. Every expired unit goes to the head of the list first, and what is
+  left serves the request. The count is only a sizing hint: everything that decides the answer is re-read under the
+  L3 locks, and an undercount only leaves an overdue hold for the sweeper (≤ 1 s).
+- Trade-off: one request may now expire more holds than it asked for (up to the list length). That is work the
+  sweeper would do within a second anyway, and it is bounded by the overdue holds that actually exist.
+- Tests: test/waitlist.test.ts "inline expiry counts the demand already waiting" (join → 409 `not_sold_out`; buyer
+  → 201), with exact counters, one promotion and zero deadlock retries.
+
+## D-078 CSV formula guard covers whitespace, control characters and Unicode forms
+- Context: D-038 guarded only cells whose first character was `=` `+` `-` `@` TAB or CR. Spreadsheets also evaluate a
+  formula after leading spaces, and may skip a leading control or invisible character. Excel with East Asian input
+  methods and Google Sheets also accept full-width `＝` `＋` `－` `＠` as formula starts. OWASP's CSV injection guidance
+  says to neutralise all of these.
+- Decision: a cell gets a leading `'` when (1) its first character is a control or format character (`\p{Cc}`,
+  `\p{Cf}`: TAB, CR, LF, other C0/C1 controls, zero-width space, BOM, bidi marks), or (2) its first character after
+  any leading whitespace (ASCII or Unicode, e.g. U+3000) is `=` `+` `-` `@`, a full-width form (U+FF1D, U+FF0B,
+  U+FF0D, U+FF20) or a small form (U+FE66, U+FE62, U+FE63, U+FE6B). It applies to every cell, so holder names and
+  ticket-type names alike. Every cell is still double-quoted with `"` doubled, records end in CRLF, column order is
+  unchanged, and nothing else in the cell changes.
+- Verified: by automated tests that parse the exported CSV with a strict RFC 4180 parser
+  (test/check-in.test.ts "guards formula prefixes behind whitespace or control characters and in full-width or small
+  forms"). Covered: 16 guarded holder names, 4 guarded ticket-type names, and ordinary text that must stay unchanged
+  (accents, CJK, `A = B`, `1+1`, a leading space, embedded newlines, quotes and commas).
+- **Not verified**: opening the file in Microsoft Excel or Google Sheets. This environment has neither, so the
+  behaviour of those apps comes from the OWASP guidance, not from a test run. Trade-off: text that really starts
+  with `-` or `+` (e.g. `-5`) shows with a visible `'` in some viewers.

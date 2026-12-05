@@ -8,7 +8,8 @@ const BATCH = 100;
 /** Idempotency keys older than 48 h are purged at most this often (D-031). */
 const PURGE_INTERVAL_MS = 60_000;
 
-export type SweeperOptions = { intervalMs: number; log: FastifyBaseLogger };
+/** `holdSeconds`: hold of orders created by waitlist promotions on expiry (ORDER_HOLD_SECONDS). */
+export type SweeperOptions = { intervalMs: number; holdSeconds: number; log: FastifyBaseLogger };
 
 /**
  * Expiry sweeper, in the API process (docs/API.md "Expiry"). Each round finds pending orders past `expires_at` and
@@ -68,7 +69,7 @@ export class OrderSweeper {
     // One at a time: each holds a connection and row locks; one failing must not stop the others.
     for (const id of ids) {
       try {
-        if (await expireOverdueOrder(id)) expired++;
+        if (await expireOverdueOrder(id, this.opts.holdSeconds)) expired++;
       } catch (err) {
         this.opts.log.error({ err, orderId: id }, 'order expiry failed');
       }

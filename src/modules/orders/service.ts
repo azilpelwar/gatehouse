@@ -1,6 +1,6 @@
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import type pg from 'pg';
-import { pool, withTransaction, type Db } from '../../db/pool.js';
+import { CommitThenThrow, pool, withTransaction, type Db } from '../../db/pool.js';
 import { AppError, errors } from '../../lib/errors.js';
 import { isUuid, sortedIds } from '../../lib/ids.js';
 import type { CursorPosition } from '../../lib/pagination.js';
@@ -8,8 +8,11 @@ import { salesBounds, type TicketTypeRow } from '../events/repo.js';
 import { findRole } from '../orgs/repo.js';
 import { canSee, loadAccess } from '../teams/access.js';
 import { emit } from '../webhooks/service.js';
+import { promoteWaiting } from '../waitlist/promote.js';
+import { countWaiting } from '../waitlist/repo.js';
 import * as repo from './repo.js';
 import type { CreateOrderBody, PaymentOutcome } from './schema.js';
+import { issueTickets } from './tickets.js';
 
 export { toOrder, toTicket } from './repo.js';
 
@@ -20,42 +23,37 @@ const orderNotFound = () => errors.notFound('Order not found');
 const invalidState = () =>
   errors.conflict('invalid_order_state', 'Only a pending order that has not expired can be changed');
 
-async function issueTickets(client: Db, order: repo.OrderRow, items: repo.ItemRow[]): Promise<repo.Ticket[]> {
-  const buyer = await repo.findBuyer(client, order.user_id);
-  if (!buyer) throw errors.unauthenticated();
-  const tickets = items.flatMap((i) =>
-    Array.from({ length: i.quantity }, () => ({
-      ticket_type_id: i.ticket_type_id,
-      price_cents: Number(i.unit_price_cents),
-      code: randomBytes(32).toString('base64url'),
-    })),
-  );
-  await repo.insertTickets(client, order.id, order.event_id, buyer, tickets);
-  return (await repo.listOrderTickets(client, order.id)).map((t) => repo.toTicket(t, true));
-}
-
 // ---- Inventory ----
 
 /**
- * Gives units held by a pending order back to sale: held_count −= quantity per type. The caller holds the L3 locks of
- * every type in `items` and has already moved the order out of `pending`.
+ * Gives units held by a pending order back: held_count −= quantity per type, then the waitlist gets them first
+ * (promoteWaiting, L6 under the same L3 locks, D-036); what nobody waits for stays on public sale. The caller holds
+ * the L3 locks of every type in `items` (and L2 share on the event) and has already moved the order out of `pending`.
+ * `holdSeconds` is the hold of any order created by a promotion.
  */
-export async function releaseHeld(client: Db, items: { ticket_type_id: string; quantity: number }[]): Promise<void> {
-  // Waitlist slice: promote waiting entries here (L6, under the same L3 locks) before units return to public sale.
+export async function releaseHeld(
+  client: pg.PoolClient,
+  items: { ticket_type_id: string; quantity: number }[],
+  holdSeconds: number,
+): Promise<void> {
   // Summed per type first: an UPDATE ... FROM with two rows for one target row applies only one of them.
   const perType = new Map<string, number>();
   for (const i of items) perType.set(i.ticket_type_id, (perType.get(i.ticket_type_id) ?? 0) + i.quantity);
-  await repo.subtractHeld(
-    client,
-    [...perType].map(([ticket_type_id, quantity]) => ({ ticket_type_id, quantity })),
-  );
+  const released = [...perType].map(([ticket_type_id, quantity]) => ({ ticket_type_id, quantity }));
+  await repo.subtractHeld(client, released);
+  await promoteWaiting(client, released, holdSeconds);
 }
 
 /** Expires pending orders the caller holds at L4 (with all their types at L3): two statements however many. */
-async function expireLocked(client: pg.PoolClient, orderIds: string[], items: repo.ItemRow[]): Promise<void> {
+async function expireLocked(
+  client: pg.PoolClient,
+  orderIds: string[],
+  items: repo.ItemRow[],
+  holdSeconds: number,
+): Promise<void> {
   if (orderIds.length === 0) return;
   await repo.expireOrders(client, orderIds);
-  await releaseHeld(client, items);
+  await releaseHeld(client, items, holdSeconds);
 }
 
 // ---- Access (SPEC:117–121, D-066) ----
@@ -143,14 +141,24 @@ async function checkTypesBelong(client: pg.PoolClient, eventId: string, body: Cr
  * those orders sorted; each still pending and overdue (clock_timestamp(), D-051) is expired. Returns the requested
  * types' rows as they stand after expiry, all held at L3.
  */
-async function lockTypesExpiringOverdue(
+export async function lockTypesExpiringOverdue(
   client: pg.PoolClient,
   wanted: { ticket_type_id: string; need: number }[],
+  holdSeconds: number,
 ): Promise<TicketTypeRow[]> {
   const requested = wanted.map((w) => w.ticket_type_id);
-  // Bounded by the request itself: Σ requested units ≤ 50 types × max_per_order 1,000 (D-028, D-070).
-  const maxOrders = wanted.reduce((n, w) => n + w.need, 0);
-  const overdueItems = await repo.findOverdueItems(client, wanted, maxOrders);
+  // Released units go to the people already waiting first (FIFO promotion, D-036), so the request's own need only
+  // starts after theirs: per type, discover up to need + waiting overdue holds (D-077). Without this, one expired
+  // unit would go to the head of the list and a second overdue unit would stay hidden, giving a false sold_out to a
+  // buyer or letting a join in although a unit is free (not_sold_out). Read unlocked like the rest of phase 1.
+  const waiting = await countWaiting(client, requested);
+  const sized = wanted.map((w) => ({
+    ticket_type_id: w.ticket_type_id,
+    need: w.need + (waiting.get(w.ticket_type_id) ?? 0),
+  }));
+  // Bounded by the request plus the demand already queued on its types (D-070, D-077).
+  const maxOrders = sized.reduce((n, w) => n + w.need, 0);
+  const overdueItems = await repo.findOverdueItems(client, sized, maxOrders);
   const byOrder = new Map<string, repo.ItemRow[]>();
   for (const item of overdueItems) {
     const list = byOrder.get(item.order_id);
@@ -179,6 +187,7 @@ async function lockTypesExpiringOverdue(
         client,
         expiring.map((o) => o.id),
         expiring.flatMap((o) => byOrder.get(o.id)!),
+        holdSeconds,
       );
       types = await repo.readTicketTypes(client, lockIds);
     }
@@ -266,17 +275,25 @@ export function createOrder(input: CreateOrderInput): Promise<StoredResponse> {
     const types = await lockTypesExpiringOverdue(
       client,
       unlocked.map((tt) => ({ ticket_type_id: tt.id, need: Math.min(sums.get(tt.id)!, tt.max_per_order) })),
+      input.holdSeconds,
     );
     const byId = new Map(types.map((t) => [t.id, t]));
     const lines = requested.map((id) => ({ tt: byId.get(id)!, quantity: sums.get(id)! }));
 
     // Authoritative re-check under the L3 locks, with the clock read after them (D-051): a concurrent PATCH may have
-    // lowered max_per_order or moved the window since the pre-check.
-    checkLineRules(lines, BigInt(await repo.clockMicros(client)), eventStartUs);
-    for (const { tt, quantity } of lines) {
-      if (tt.quantity - tt.sold_count - tt.held_count < quantity) {
-        throw errors.conflict('sold_out', `Not enough tickets left for ticket type ${tt.id}`);
+    // lowered max_per_order or moved the window since the pre-check. Nothing is written before these checks except
+    // the inline expiry above, which is kept when they reject the request (D-053: the expired holds are released and
+    // anyone waiting is promoted now, not at the next sweep; the buyer then sees sold_out while anyone waits).
+    try {
+      checkLineRules(lines, BigInt(await repo.clockMicros(client)), eventStartUs);
+      for (const { tt, quantity } of lines) {
+        if (tt.quantity - tt.sold_count - tt.held_count < quantity) {
+          throw errors.conflict('sold_out', `Not enough tickets left for ticket type ${tt.id}`);
+        }
       }
+    } catch (err) {
+      if (err instanceof AppError) return new CommitThenThrow(err);
+      throw err;
     }
 
     const items = lines.map(({ tt, quantity }) => ({
@@ -369,7 +386,7 @@ export async function payOrder(
  * (sorted, one statement) → L4 order, and the state re-checked with clock_timestamp() (D-051). An overdue order is
  * not expired here: it is 409 and stays as it is until expiry runs.
  */
-export async function cancelOrder(callerId: string, orderId: string): Promise<repo.Order> {
+export async function cancelOrder(callerId: string, orderId: string, holdSeconds: number): Promise<repo.Order> {
   const found = await requireBuyer(callerId, orderId);
   const items = await repo.listItems(pool, [orderId]);
   return withTransaction(async (client) => {
@@ -378,7 +395,7 @@ export async function cancelOrder(callerId: string, orderId: string): Promise<re
     const locked = await lockOrderForStateChange(client, orderId);
     if (!locked || locked.status !== 'pending' || locked.overdue) throw invalidState();
     const row = await repo.setOrderStatus(client, orderId, 'cancelled');
-    await releaseHeld(client, items);
+    await releaseHeld(client, items, holdSeconds);
     return repo.toOrder(row, items);
   });
 }
@@ -387,7 +404,7 @@ export async function cancelOrder(callerId: string, orderId: string): Promise<re
  * Sweeper: expires one order if it is still pending and overdue once locked, with the full lock order (L2 share →
  * L3 all its types → L4). True if it was expired by this call.
  */
-export async function expireOverdueOrder(orderId: string): Promise<boolean> {
+export async function expireOverdueOrder(orderId: string, holdSeconds: number): Promise<boolean> {
   const order = await repo.findOrder(pool, orderId);
   if (!order || order.status !== 'pending') return false;
   const items = await repo.listItems(pool, [orderId]);
@@ -396,7 +413,7 @@ export async function expireOverdueOrder(orderId: string): Promise<boolean> {
     await repo.lockTicketTypes(client, sortedIds(items.map((i) => i.ticket_type_id)));
     const locked = await lockOrderForStateChange(client, orderId);
     if (!locked || locked.status !== 'pending' || !locked.overdue) return false;
-    await expireLocked(client, [orderId], items);
+    await expireLocked(client, [orderId], items, holdSeconds);
     return true;
   });
 }

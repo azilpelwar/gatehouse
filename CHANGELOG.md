@@ -6,6 +6,29 @@ Change requests are numbered as in `docs/CHANGE-REQUESTS.md`.
 ## [Unreleased]
 
 ### Added
+- Refunds: `POST /api/orgs/{orgId}/orders/{orderId}/refunds` (owner, or lead of the order's event; `Idempotency-Key`
+  required) voids the chosen tickets, writes one `refund` ledger entry (0 cents for free tickets), sets the order
+  `partially_refunded` or `refunded`, offers the released units to the waitlist first and fires `order.refunded`.
+- Ledger: `GET /api/orgs/{orgId}/ledger` (owner; leads see only their events) with an org-wide `summary`
+  (`gross_cents`, `refunded_cents`, `net_cents`) on every page.
+- Waitlist: `POST`/`DELETE /api/events/{eventId}/ticket-types/{ttId}/waitlist` and `GET .../waitlist/me`. Units
+  released by buyer cancel, expiry or refund go to the first person waiting as a pending 1-ticket order (paid at once
+  when free); `waitlist.promoted` fires.
+- Event cancel: `POST /api/orgs/{orgId}/events/{eventId}/cancel` (owner) voids every ticket, refunds paid orders,
+  cancels pending ones, clears waitlists and fires `event.cancelled`.
+- Check-in and attendees: `POST /api/orgs/{orgId}/events/{eventId}/check-in` (fires `ticket.checked_in`),
+  `GET .../attendees` (paginated, `?q=` search) and `GET .../attendees.csv` (formula-safe CSV).
+- Additive migrations `013_refunds.sql` (refunds, refund_tickets) and `014_waitlist.sql` (waitlist_entries).
+
+### Changed
+- Refund `ticket_ids` has no 1,000-item cap any more; the 100 KB body limit bounds it (D-075).
+- Refund replays are re-authorised after the idempotency-key lock, before the stored response is returned (D-076).
+- Inline expiry also covers the people already waiting, so a join gets `not_sold_out` and a buyer gets the unit when
+  overdue holds free more units than the waitlist needs (D-077).
+- Attendee CSV export also guards formulas after leading whitespace, behind control/invisible characters, and in
+  full-width or small Unicode forms (D-078).
+- An order or waitlist request that is rejected after expiring overdue holds on its ticket types now keeps that
+  expiry and the waitlist promotions it caused (D-072). Previously they were rolled back until the next sweep.
 - Buyers can pay held orders with the supported mock cards. Successful payments convert the hold to sold inventory,
   issue tickets, record one ledger entry, and enqueue `order.paid` in a single transaction. Orders store only the last
   four digits. `GET /api/me/tickets` lists tickets held by the caller, with codes.
