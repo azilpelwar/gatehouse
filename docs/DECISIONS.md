@@ -225,7 +225,11 @@ mentions CLAUDE.md as an allowed harness file), webhook features (lines 45–46,
 - Orders created directly as `paid` (total 0) have `expires_at: null`.
 
 ## D-028 Order body limits
-- `items` has 1–50 lines. `quantity` is an integer ≥ 1. A summed quantity over `max_per_order` is 400
+- `items` has at least 1 line. No other limit on lines or on different ticket types: the 100 KB body limit bounds
+  them (about 1,500 lines). Splitting valid quantities across lines never changes validity, first call or replay
+  (SPEC:218). Revised twice on 2026-12-05: "1–50 lines", then "≤ 50 different types"; both rejected orders SPEC:199
+  allows (D-071).
+  `quantity` is an integer ≥ 1. A summed quantity over `max_per_order` is 400
   `max_per_order_exceeded` (checked before sales window and stock).
 
 ## D-029 Free orders fire `order.paid`
@@ -675,3 +679,80 @@ mentions CLAUDE.md as an allowed harness file), webhook features (lines 45–46,
     entries; other staff → 403;
   - event cancel stays owner-only (owners see everything, so rule 8 doesn't apply to them; staff → 404 if they can't
     see the event, else 403).
+
+## D-067 `tickets` table arrives with the orders slice
+- Context: PLAN.md put `tickets` in slice 6 (payments), but SPEC:203 says a total-0 order is created paid with its
+  tickets issued, and that is slice 5 behaviour.
+- Decision: `migrations/011_orders.sql` creates `tickets` (shape as in ARCHITECTURE). Slice 6 adds only the ledger.
+- Trade-off: none beyond the slice boundary moving.
+
+## D-068 `orders.org_id` has no foreign key
+- Context: `org_id` is copied from the event so the org order list is one index scan. An FK on it would take
+  `FOR KEY SHARE` on the org row at order insert, which queues every purchase behind a member change holding the
+  org `FOR UPDATE` (L1), and puts an L1 lock after L2/L3 in the lock order (D-049, same issue as D-060).
+- Decision: no FK; the value always comes from the event row locked in the same transaction. Orgs are never deleted.
+- Trade-off: integrity of that column rests on the code path, not the DB.
+
+## D-069 Order request limits and the idempotency store
+- An order line's `quantity` is an integer 1–1,000,000 (so the summed total can't overflow); anything above
+  `max_per_order` is still `400 max_per_order_exceeded`. There is **no** order-wide unit cap: SPEC:199 limits each
+  ticket type by its own `max_per_order`, so a valid multi-type order may total more than 1,000 units. (A 1,000-unit
+  cap added after review was removed: it rejected orders the spec allows.) A `ticket_type_id` that isn't a UUID, or
+  isn't a type of this event, is `400 validation_error` naming `items.N.ticket_type_id`.
+- Work per request is bounded by the request: lines fit in 100 KB (D-028) and each type's total is ≤ its
+  `max_per_order` (≤ 1,000).
+  A free order inserts its tickets in chunks of 1,000 rows, so no single statement nears `statement_timeout`. Stock
+  changes stay one atomic `UPDATE ... unnest` per counter under the L3 locks, all-or-nothing in one transaction.
+- The stored replay body is the original 201 body, ticket codes included (only the same buyer can replay it, D-030).
+- The expiry sweeper also deletes idempotency keys older than 48 h (at most once a minute), so keys live 48–49 h
+  (SPEC: at least 24 h).
+- The sales window is compared with `clock_timestamp()` read as epoch microseconds after the locks, matching the
+  stored bounds (D-051, D-058).
+
+## D-070 Expiry is decided after every lock is held; inline expiry is sized by need
+- Context 1: the L4 lock query computed `expires_at <= clock_timestamp()` in its own `SELECT ... FOR UPDATE`.
+  Postgres computes that output when it first reads the row; after waiting on the lock it recomputes only if the row
+  was changed. A cancel that queued behind a transaction holding the order (which then committed without changing it)
+  past `expires_at` saw "not overdue" and cancelled, releasing stock after the hold had run out (SPEC:224).
+- Decision 1: the lock query reads no clock. Once L2 → L3 → L4 are all held, a separate statement compares
+  `expires_at <= clock_timestamp()` in SQL (microsecond precision). Cancel, the sweeper and inline expiry use it
+  through `lockOrderForStateChange` / `overdueAfterLocks`; **pay (slice 6) must too**.
+  Test: "a cancel that waits on the order lock past expires_at → 409, and releases nothing".
+- Context 2: inline expiry looked at only 50 overdue orders per request, so 51 expired one-unit holds could not fill
+  a 51-unit request: a false `sold_out`.
+- Decision 2: phase 1 finds, per requested type, up to *requested quantity* overdue orders holding it (each frees at
+  least one unit of it). The only overall bound is the request's own size, Σ requested units; only requests that
+  already pass `max_per_order` get here (D-071), so it is at most `max_per_order` (≤ 1,000) per type. So every valid order finds enough stale holds to fill it if they exist:
+  no false `sold_out` from holds that were overdue when the request started. Then one sorted L3 batch on the union,
+  one sorted L4 batch on those orders, the post-lock clock read, and the expiry itself in two statements
+  (`UPDATE orders ... WHERE id = ANY`, then `held_count` summed per type), however many orders. Lock order is
+  event → sorted ticket types → sorted orders; never an L3 lock after L4.
+  - Revised 2026-12-05: a first version capped this at 50 orders, then 2,000; a valid 1,000 + 1,000 + 1 order behind
+    2,001 stale holds still got a false `sold_out`. Tests: "51 overdue one-unit holds are all released for a
+    51-unit order", "2,001 overdue one-unit holds across three types are all released for a 1,000 + 1,000 + 1
+    order" (seeded with the sweeper off; asserts exact counters and zero retries).
+  - Only holds that turn overdue after phase 1 and touch a type outside the locked batch are left for the sweeper.
+- Trade-off: when that many stale holds exist, one order request does up to Σ requested units of expiry work (in
+  constant statements) while holding its type locks. The load-test overdue-holds scenario measures it.
+
+## D-071 Request rules are checked before any lock or inline expiry; no ticket-type count cap
+- Context: (1) the line rules (`max_per_order`, sales window) ran only after the L3 locks and inline expiry, so a
+  request with an invalid quantity (e.g. 1,000,000 units) sized the expiry work by that quantity, held ticket-type
+  locks while doing it, and only then got 400. Repeated, that blocks legitimate buyers of those types: with the
+  types locked by someone else it even waits out `statement_timeout` (500). (2) The "≤ 50 different ticket types" limit
+  (D-028 first revision) rejected orders SPEC:199 allows.
+- Decision:
+  - After the L2 event lock and the type-membership check, the service reads the requested types **without locks**
+    and runs `checkLineRules`: `max_per_order` → 400 `max_per_order_exceeded`, then the sales window → 409
+    `sales_closed`, with the DB clock. Only a request that passes takes L3 locks and does inline expiry, sized
+    `min(requested, max_per_order)` per type. The same rules run again under the L3 locks with a fresh clock read
+    (authoritative: a concurrent PATCH may have lowered `max_per_order` or closed the window). Error precedence is
+    unchanged. Test: "requests that break max_per_order or the sales window are rejected before any lock or inline
+    expiry" (holds the type row; an invalid request answers instead of waiting, and stale holds stay untouched).
+  - No limit on different ticket types; the 100 KB body limit bounds lines. Test: "an order spanning 51 different
+    ticket types → 201".
+- Trade-off and accepted risk: with no type cap, the largest possible order is about 1,500 types × `max_per_order`
+  1,000. Only an event whose own organiser made that many free types with high `max_per_order` can produce a free
+  order of that size, and then one request writes that many tickets (in 1,000-row chunks) and a large stored replay
+  body. Paid orders write no tickets at creation. **Flagged for the human**: if that is not acceptable, the
+  conventional fix is a limit on ticket types per event at creation time (organiser-side), not a purchase-side cap.

@@ -494,9 +494,9 @@ Header `Idempotency-Key`: required, 1–255 chars, printable ASCII (0x20–0x7E)
 
 | Field | Type | Rules |
 |---|---|---|
-| `items` | array | 1–50 lines (D-028) |
-| `items[].ticket_type_id` | string | must be a ticket type of this event → else `400 validation_error` |
-| `items[].quantity` | integer | ≥ 1 |
+| `items` | array | ≥ 1 line; any number of lines and ticket types within the 100 KB body limit (D-028, D-071) |
+| `items[].ticket_type_id` | string | must be a ticket type of this event (a non-UUID too) → else `400 validation_error` |
+| `items[].quantity` | integer | 1–1,000,000 per line (D-069); the summed total per type is checked against `max_per_order` |
 
 Lines for the same ticket type are summed. Everything below runs in one transaction that first takes a
 transaction advisory lock on `(user, "create_order", key)` when the key is well-formed, so requests with the same key
@@ -511,19 +511,22 @@ Check order:
 3. No stored key → normal path:
    1. `404 not_found` — event unknown, draft or cancelled
    2. `400 validation_error` — body shape, Idempotency-Key, ticket type not in event
-   3. `400 max_per_order_exceeded` — summed quantity for a type > its `max_per_order`
+   3. `400 max_per_order_exceeded` — summed quantity for a type > its `max_per_order`. Steps 3–4 are checked first
+      without locks, so an invalid request takes no ticket-type lock and expires nothing, then again under the
+      locks (D-071)
    4. `409 sales_closed` — any line outside its sales window, or event already started
    5. `409 sold_out` — any line can't be filled; nothing is held
    6. success: order and key row (with the response) are committed together
 
-"Same body" here means the same event id and the same multiset of `{ticket_type_id → total quantity}`. A
+"Same body" here means the same event id and the same `{ticket_type_id → total quantity}` map, so one 51-unit line
+and 51 one-unit lines for that type are the same request, and 52 one-unit lines are a different one (409). A
 replayed request whose hash matches is never re-validated against current rules (D-031).
 
 Success `201 {"order": {order}, "tickets": []}` with `status: "pending"` and `expires_at = now + ORDER_HOLD_SECONDS`.
 If `total_cents` is 0: `201` with `status: "paid"`, tickets issued (`tickets` filled, with codes), no ledger
 entry, `order.paid` fires (D-029).
 
-Idempotency details: keys are scoped per user and per endpoint and kept ≥ 24 h. Line order and splitting are
+Idempotency details: keys are scoped per user and per endpoint and kept 48 h (purged by the sweeper, D-069). Line order and splitting are
 ignored. Only 2xx responses are stored, so a failed request doesn't use up its key. Concurrent requests with the same
 key produce exactly one order: the advisory lock serialises them, so the second one sees the stored key and replays.
 Without the lock it could hit `sold_out` because the first took the stock.

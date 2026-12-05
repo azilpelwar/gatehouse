@@ -51,6 +51,9 @@ export type Config = {
   /** Not an env var: how long a login waits for in-flight attempts of its email before 429 busy (D-015). */
   loginAdmissionTimeoutMs: number;
   orderHoldSeconds: number;
+  /** Not env vars: the expiry sweeper's knobs (docs/API.md "Expiry"). Tests shorten or disable it. */
+  orderSweeperEnabled: boolean;
+  orderSweepIntervalMs: number;
   webhookRetryBaseSeconds: number;
   webhookAllowedHosts: string[];
   /** Not env vars: the delivery worker's knobs. Tests shorten them; SPEC:334 fixes the timeout at 5 s. */
@@ -78,6 +81,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     passwordWorkQueueMax: e.PASSWORD_WORK_QUEUE_MAX,
     loginAdmissionTimeoutMs: 5_000,
     orderHoldSeconds: e.ORDER_HOLD_SECONDS,
+    orderSweeperEnabled: true,
+    orderSweepIntervalMs: 1_000,
     webhookRetryBaseSeconds: e.WEBHOOK_RETRY_BASE_SECONDS,
     webhookAllowedHosts: e.WEBHOOK_ALLOWED_HOSTS,
     webhookWorkerEnabled: true,

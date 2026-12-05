@@ -271,7 +271,7 @@ sorted batch. Releasing an order touches *all* of that order's ticket types, so 
 an order must include all of that order's types in its L3 batch.
 
 **Inline expiry, two phases** (create order, waitlist join, CSV import; D-053):
-1. *Discover, no locks*: find `pending` orders with `expires_at <= clock_timestamp()` that have an item in the
+1. *Discover, no locks*: per requested type, up to the requested quantity (bounded by the request: Σ requested units, D-070), find `pending` orders with `expires_at <= clock_timestamp()` that have an item in the
    requested types, and read **all** ticket types of those orders from `order_items`.
 2. *Lock*: L3 on `requested ∪ discovered` types, sorted by id, in one statement; then L4 on the discovered orders,
    sorted by id.
@@ -280,6 +280,8 @@ an order must include all of that order's types in its L3 batch.
 4. An order that became overdue after phase 1 and has a type outside the locked batch is **left for the sweeper**
    (≤ 1 s). Its units still count as held, so the worst case is a brief false `sold_out`, never an oversell and
    never an out-of-order lock.
+5. Overdue is always decided by a separate `clock_timestamp()` comparison made after the last lock (L4) is held, never
+   inside the locking `SELECT` (D-070). Cancel, the sweeper and pay do the same.
 
 | Operation | Locks, in order |
 |---|---|
