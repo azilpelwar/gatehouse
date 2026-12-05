@@ -20,9 +20,19 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - Added nullable `team_id` to events. Staff assigned to teams see covered events and their associated orders, check-in, attendee, CSV, and cover operations. Team leads can refund orders and view ledger entries for events they lead, and manage their own event-scoped webhooks.
 - Migration `010_teams.sql` adds the team tables, `events.team_id`, and `webhooks.lead_user_id`. Existing events remain unassigned, existing webhooks keep organization-wide delivery, and requests that omit `team_id` continue to work.
 
+### Benchmark
+
+- `make load` now runs the reproducible SPEC:347 benchmark on an isolated stack seeded with 100 events, 10,000 tickets and 5,000 ledger entries. It measures the seven listed routes at 50 concurrent clients, applies a p95 threshold below 500 ms to each route, and then checks the inventory and ledger invariants. The generic `load/smoke.js` template has been removed.
+
 ### Fixed before release
 
+- Webhook worker: delivery attempts are dispatched concurrently (up to 100 in flight per instance) instead of one batch at a time, so a receiver that hangs for the 5 s timeout no longer delays other webhooks' deliveries and retries. Found by `make redteam`: a 1 s retry arrived after 5.2 s (D-060).
+
 - Payment checks the database clock again when converting a pending hold to a paid order.
+- Org member PATCH and DELETE: a request started after the caller was demoted returns 403 `forbidden`, even against the sole owner who demoted them. 409 `last_owner` stays for requests that overlapped the demotion (D-019).
+- Ledger amounts and summary totals stay exact JSON integers above `Number.MAX_SAFE_INTEGER`; such totals used to return 500 (D-084).
+- Org invitations, team creation, team PATCH and team invitations look up a readable `email`, `parent_team_id` or `user_id` before checking the caller's role: an unknown reference is 404, ahead of 403 and of unrelated 400s (D-083).
+- Buyer cancellation checks the pending status and hold deadline in the same statement that cancels the order. A hold that runs out during the request now returns 409 `invalid_order_state` and keeps the order pending, without releasing stock or promoting anyone from the waitlist.
 - Refund replays re-check authorization after taking the idempotency-key lock. Refund list size follows the JSON body limit.
 - Inline expiry refreshes waitlist demand while holding the inventory locks. Expiry and promotions persist even when the initiating purchase or join is rejected.
 - CSV export guards formulas behind whitespace, control and invisible characters, including full-width and small formula markers.

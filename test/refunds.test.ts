@@ -1144,6 +1144,48 @@ describe('GET /api/orgs/{orgId}/ledger', () => {
   });
 });
 
+describe('GET /api/orgs/{orgId}/ledger: exact totals past Number.MAX_SAFE_INTEGER (D-084)', () => {
+  it('writes amounts and summary as exact JSON integers in the raw response', async () => {
+    const org = await newOrg();
+    const s = await shop(org, { types: [{ price_cents: 2500 }] });
+    const b = await buy(s, [[0, 1]]);
+    const { rows } = await pool.query<{ user_id: string; event_id: string }>(
+      'SELECT user_id, event_id FROM orders WHERE id = $1',
+      [b.order.id],
+    );
+    const { user_id: userId, event_id: eventId } = rows[0]!;
+    // Two more paid orders written directly, with ledger amounts no API order could reach.
+    const big = ['9007199254740991', '9007199254740993']; // MAX_SAFE_INTEGER and MAX_SAFE_INTEGER + 2
+    for (const amount of big) {
+      const { rows: o } = await pool.query<{ id: string }>(
+        `INSERT INTO orders (user_id, event_id, org_id, total_cents, status, paid_at)
+         VALUES ($1, $2, $3, $4::bigint, 'paid', clock_timestamp()) RETURNING id`,
+        [userId, eventId, org.orgId, amount],
+      );
+      await pool.query(
+        `INSERT INTO ledger_entries (org_id, order_id, type, amount_cents) VALUES ($1, $2, 'payment', $3::bigint)`,
+        [org.orgId, o[0]!.id, amount],
+      );
+    }
+    await pool.query(`INSERT INTO ledger_entries (org_id, order_id, type, amount_cents) VALUES ($1, $2, 'refund', 1)`, [
+      org.orgId,
+      b.order.id,
+    ]);
+    // 2500 + 9007199254740991 + 9007199254740993 = 18014398509484484; refunded 1; net 18014398509484483.
+    // None of these is representable as a double, so the assertions are on the raw bytes.
+    const res = await getLedger(org, org.owner.token);
+    expect(res.statusCode, res.body).toBe(200);
+    expect(res.body).toContain(
+      '"summary":{"gross_cents":18014398509484484,"refunded_cents":1,"net_cents":18014398509484483}',
+    );
+    expect(res.body).toContain('"amount_cents":9007199254740993,');
+    expect(res.body).toContain('"amount_cents":9007199254740991,');
+    expect(res.body).toContain('"amount_cents":2500,');
+    // Still JSON numbers, not strings.
+    expect(res.body).not.toMatch(/"(gross|refunded|net|amount)_cents":"/);
+  });
+});
+
 describe('refunds under concurrency', () => {
   it('20 parallel refunds of the same ticket with different keys → one 201, the rest 409 already_refunded', async () => {
     const org = await newOrg();

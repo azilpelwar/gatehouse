@@ -1,0 +1,11 @@
+# SPEC:347 benchmark stack, used only by load/bench.sh (`make load`). It runs as its own Compose project
+# (`gatehouse-bench`), so it gets its own containers and its own `pgdata` volume. The dev stack and its data are
+# never touched. bench.sh removes the project's volume before each run, so every run starts from the same seed.
+services:
+  app:
+    # Published on loopback only, on a port that doesn't clash with the dev stack. k6 doesn't use it: it runs on the
+    # project's network and calls http://app:8080 directly. Only the seed script on the host uses this port.
+    ports: !override
+      - '127.0.0.1:${BENCH_PORT:-18080}:8080'
+    environment:
+      LOG_LEVEL: warn

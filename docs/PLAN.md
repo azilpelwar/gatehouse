@@ -196,6 +196,10 @@ Each fires the two operations in parallel ~20 times and asserts the end state pl
   `refunded_cents` = Σ prices of tickets voided by refund or cancellation; no ticket in two refunds.
 
 ### Then
+**Done 2026-12-05:** `make load` (`load/bench.sh`) runs all seven SPEC:347 routes on the isolated seed and checks
+`load/verify.sql`; all p95 values are 12–93 ms and no invariant was violated (README "Load results"). The two requests
+below are covered by it, except the stale-holds order-creation comparison, which is still open.
+
 **Requested for `/load-test` (human, 2026-12-05):** implement and run the SPEC:347 benchmark for
 `GET /api/events` and `GET /api/events/{eventId}` on an **isolated** seeded stack (its own compose project and volume,
 not the dev DB) with 100 events, 10,000 tickets and 5,000 ledger entries in one org. Default list `limit`, 50

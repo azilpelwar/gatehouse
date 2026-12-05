@@ -418,8 +418,8 @@ export async function payOrder(
 
 /**
  * POST /orders/{orderId}/cancel. Access first (404/403, unlocked), then L2 event share → L3 all the order's types
- * (sorted, one statement) → L4 order, and the state re-checked with clock_timestamp() (D-051). An overdue order is
- * not expired here: it is 409 and stays as it is until expiry runs.
+ * (sorted, one statement) → L4 order, and the state re-checked with clock_timestamp() (D-051), then again by the
+ * cancelling UPDATE itself. An overdue order is not expired here: it is 409 and stays as it is until expiry runs.
  */
 export async function cancelOrder(callerId: string, orderId: string, holdSeconds: number): Promise<repo.Order> {
   const found = await requireBuyer(callerId, orderId);
@@ -429,7 +429,10 @@ export async function cancelOrder(callerId: string, orderId: string, holdSeconds
     await repo.lockTicketTypes(client, sortedIds(items.map((i) => i.ticket_type_id)));
     const locked = await lockOrderForStateChange(client, orderId);
     if (!locked || locked.status !== 'pending' || locked.overdue) throw invalidState();
-    const row = await repo.setOrderStatus(client, orderId, 'cancelled');
+    // The deadline may pass between the locked read and here: the UPDATE re-checks it, and 0 rows → 409 with
+    // nothing released (the hold stays until expiry runs; no promotion).
+    const row = await repo.cancelPendingOrder(client, orderId, found.user_id);
+    if (!row) throw invalidState();
     await releaseHeld(client, items, holdSeconds);
     return repo.toOrder(row, items);
   });

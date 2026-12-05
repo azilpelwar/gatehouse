@@ -398,6 +398,22 @@ export async function setOrderStatus(db: Db, orderId: string, status: OrderStatu
   return rows[0]!;
 }
 
+/**
+ * Buyer cancel (caller holds L4). Status and deadline are re-checked in the statement that writes, against
+ * clock_timestamp() read by that statement, so a hold that runs out after the locked read is never cancelled.
+ * undefined → no row changed → 409 invalid_order_state.
+ */
+export async function cancelPendingOrder(db: Db, orderId: string, buyerId: string): Promise<OrderRow | undefined> {
+  const { rows } = await db.query<OrderRow>(
+    `UPDATE orders o SET status = 'cancelled'
+      WHERE o.id = $1 AND o.user_id = $2 AND o.status = 'pending'
+        AND o.expires_at > clock_timestamp()
+      RETURNING ${ORDER_COLS}`,
+    [orderId, buyerId],
+  );
+  return rows[0];
+}
+
 /** Caller holds the L4 lock. Use the same clock reading to enforce expiry and record payment. */
 export async function markOrderPaid(db: Db, orderId: string, buyerId: string): Promise<OrderRow | undefined> {
   const { rows } = await db.query<OrderRow>(

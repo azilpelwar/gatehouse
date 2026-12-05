@@ -623,6 +623,26 @@ describe('delivery', () => {
     expect(list.map((a) => a.status_code)).toEqual([null, 200]);
   });
 
+  it('a receiver that hangs does not delay other webhooks: attempts run concurrently across polls (redteam)', async () => {
+    // Before the fix the worker awaited a whole batch before polling again, so one receiver taking the full
+    // timeout pushed every other webhook's due retry back by that timeout (observed: a 1 s retry arriving after 5 s).
+    const org = await setupOrg();
+    const slow = await hookOn(org);
+    const fast = await hookOn(org);
+    behaviours.set(slow.path, () => ({ status: 200, delayMs: 1_500 })); // always beyond the 400 ms timeout
+    behaviours.set(fast.path, (n) => ({ status: n === 1 ? 500 : 200 }));
+    const t0 = Date.now();
+    await emitIn(org.orgId, 'order.paid', { order: {} });
+    const [first] = await waitFor(() => (hitsFor(fast.path).length >= 1 ? hitsFor(fast.path) : undefined));
+    expect(first!.at - t0).toBeLessThan(300);
+    const [, second] = await waitFor(() => (hitsFor(fast.path).length >= 2 ? hitsFor(fast.path) : undefined));
+    const gap = second!.at - first!.at;
+    expect(gap).toBeGreaterThanOrEqual(RETRY_BASE * 1000 - 20);
+    expect(gap).toBeLessThan(RETRY_BASE * 1000 + 250); // not held back by the slow receiver's 400 ms timeout
+    expect(hitsFor(slow.path).length).toBeGreaterThanOrEqual(1);
+    behaviours.set(slow.path, () => ({ status: 200 })); // let its remaining retries succeed in the background
+  });
+
   it('records status_code null when the receiver is unreachable', async () => {
     const org = await setupOrg();
     const closed = http.createServer();

@@ -2,8 +2,9 @@
 // order cancel/pay and refunds (SPEC:241–274); decisions D-032, D-036, D-051, D-053. Plus [CR-1.28b] and [CR-1.30].
 import { randomUUID } from 'node:crypto';
 import type { FastifyInstance, LightMyRequestResponse } from 'fastify';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { pool, transactionRetryCount } from '../src/db/pool.js';
+import * as orderRepo from '../src/modules/orders/repo.js';
 import { authHeader, createTestApp } from './helpers/app.js';
 import { createUser } from './helpers/auth.js';
 import { resetDb } from './helpers/db.js';
@@ -629,6 +630,40 @@ describe('promotion on buyer cancel', () => {
     await expectNoOrder(second!, event.id);
     expect(await remaining(event.id, tt.id)).toBe(0);
     expect(await counts(tt.id)).toEqual({ held_count: 1, sold_count: 0 });
+  });
+
+  it('409 when the hold runs out between the locked read and the cancelling UPDATE: order stays pending, hold kept, nobody promoted', async () => {
+    // Sweeper off on `app`, and only DB reads below (no request that would expire the order inline).
+    const { event, tt, holder, held } = await soldOut({ quantity: 2 });
+    const w = await person();
+    await joined(w, event.id, tt.id, 1);
+
+    const cancelPendingOrder = orderRepo.cancelPendingOrder;
+    const transition = vi
+      .spyOn(orderRepo, 'cancelPendingOrder')
+      .mockImplementationOnce(async (client, id, buyerId) => {
+        // The locked read saw pending and not overdue. Cross the deadline here, in the same transaction, then run the
+        // real conditional UPDATE: deterministic, no sleeping.
+        await client.query('UPDATE orders SET expires_at = clock_timestamp() WHERE id = $1', [id]);
+        return cancelPendingOrder(client, id, buyerId);
+      });
+    try {
+      const res = await cancelOrder(held.id, holder.token);
+      expect(transition).toHaveBeenCalledOnce();
+      expectError(res, 409, 'invalid_order_state');
+    } finally {
+      transition.mockRestore();
+    }
+    expect(await orderStatus(held.id)).toBe('pending');
+    expect(await counts(tt.id)).toEqual({ held_count: 2, sold_count: 0 });
+    expect(await listSize(tt.id)).toBe(1);
+    await expectNoOrder(w, event.id);
+    const { rows } = await pool.query<{ n: number }>(
+      `SELECT count(*)::int AS n FROM webhook_events
+        WHERE type = 'waitlist.promoted' AND (body::jsonb #>> '{data,order,event_id}') = $1`,
+      [event.id],
+    );
+    expect(rows[0]!.n).toBe(0);
   });
 
   it('the promoted order is in the user’s GET /api/me/orders', async () => {

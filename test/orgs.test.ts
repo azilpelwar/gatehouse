@@ -144,6 +144,15 @@ async function waitForLockWaiters(n: number) {
   throw new Error(`timed out waiting for ${n} lock waiter(s)`);
 }
 
+/** Every membership of the org: user, role and who last changed the role, ordered by user. */
+async function memberships(orgId: string) {
+  const { rows } = await pool.query<{ user_id: string; role: string; role_changed_by: string | null }>(
+    'SELECT user_id, role, role_changed_by FROM memberships WHERE org_id = $1 ORDER BY user_id',
+    [orgId],
+  );
+  return rows;
+}
+
 /** Two owners A and B of a fresh org. */
 async function twoOwners() {
   const a = await createUser(app);
@@ -567,18 +576,43 @@ describe('POST /api/orgs/{orgId}/members', () => {
     expectError(await addMember(org.id, owner.token, build(eve.user.email)), 400, 'validation_error');
   });
 
-  it('follows 401 → 404 → 403 → 400 → 404 → 409', async () => {
+  it('follows 401 → 404 (org) → 404 (readable email, no such user) → 403 → 400 → 409 (D-083)', async () => {
     const { owner, staff, outsider, org } = await orgWithStaff();
     const valid = { email: outsider.user.email, role: 'staff' };
+    const unknown = 'nobody-at-all@example.com';
+    // 401 first, whatever the body references.
     expectError(await addMember(org.id, undefined, { bad: 1 }), 401, 'unauthenticated');
+    expectError(await addMember(org.id, undefined, { email: unknown, role: 'staff' }), 401, 'unauthenticated');
     // Non-member: 404 even with an invalid body.
     expectError(await addMember(org.id, outsider.token, { bad: 1 }), 404, 'not_found');
     expectError(await addMember(UNKNOWN_ID, owner.token, { bad: 1 }), 404, 'not_found');
-    // Staff: 403 even with an invalid body, and with a valid one.
-    expectError(await addMember(org.id, staff.token, { bad: 1 }), 403, 'forbidden');
+    // Reported: staff inviting an unknown email → 404 (was 403): the reference is resolved before the role check.
+    expectError(await addMember(org.id, staff.token, { email: unknown, role: 'staff' }), 404, 'not_found');
+    // Reported: owner inviting an unknown email with an invalid role → 404 (was 400).
+    expectError(await addMember(org.id, owner.token, { email: unknown }), 404, 'not_found');
+    expectError(await addMember(org.id, owner.token, { email: unknown, role: 'boss' }), 404, 'not_found');
+    // Known email, insufficient permissions → 403, also with an unrelated invalid field.
     expectError(await addMember(org.id, staff.token, valid), 403, 'forbidden');
-    // Owner with a bad body: 400 before the email lookup.
-    expectError(await addMember(org.id, owner.token, { email: 'nobody@example.com' }), 400, 'validation_error');
+    expectError(await addMember(org.id, staff.token, { email: outsider.user.email, role: 'boss' }), 403, 'forbidden');
+    // No readable email: the role check comes before validation.
+    expectError(await addMember(org.id, staff.token, { bad: 1 }), 403, 'forbidden');
+    expectError(await addMember(org.id, staff.token, { email: 'not-an-email', role: 'staff' }), 403, 'forbidden');
+    // Owner: a malformed or wrong-typed email is 400; a known email with a bad role is 400.
+    for (const body of [{ email: 'not-an-email', role: 'staff' }, { email: 5, role: 'staff' }, { role: 'staff' }]) {
+      expectError(await addMember(org.id, owner.token, body), 400, 'validation_error');
+    }
+    expectError(await addMember(org.id, owner.token, { email: outsider.user.email }), 400, 'validation_error');
+    expectError(
+      await addMember(org.id, owner.token, { email: staff.user.email, role: 'staff' }),
+      409,
+      'already_member',
+    );
+    // None of the rejected calls added anyone.
+    const { rows } = await pool.query<{ n: number }>('SELECT count(*)::int AS n FROM memberships WHERE org_id = $1', [
+      org.id,
+    ]);
+    expect(rows[0]!.n).toBe(2);
+    expect((await addMember(org.id, owner.token, valid)).statusCode).toBe(201);
   });
 });
 
@@ -672,10 +706,73 @@ describe('PATCH /api/orgs/{orgId}/members/{userId}', () => {
         patchMember(org.id, b.user.id, a.token, { role: 'staff' }),
         patchMember(org.id, a.user.id, b.token, { role: 'staff' }),
       ]);
-      expect([r1.statusCode, r2.statusCode].sort(), `${r1.body} ${r2.body}`).toEqual([200, 409]);
+      // The loser gets 409 if its request started before the winner's demotion committed, 403 if after (D-019).
+      const sorted = [r1.statusCode, r2.statusCode].sort();
+      expect(
+        [
+          [200, 403],
+          [200, 409],
+        ],
+        `${r1.body} ${r2.body}`,
+      ).toContainEqual(sorted);
       expect(await ownerCount(org.id)).toBe(1);
     }
     expect(transactionRetryCount()).toBe(retriesBefore);
+  });
+
+  it('a request started after the caller was demoted → 403, even against the sole owner who demoted them (D-019)', async () => {
+    for (const action of ['patch', 'delete'] as const) {
+      const { a, b, org } = await twoOwners();
+      // Timeline: A demotes B and commits. Only then does B send a request against A, now the sole owner.
+      expect((await patchMember(org.id, b.user.id, a.token, { role: 'staff' })).statusCode).toBe(200);
+      const before = await memberships(org.id);
+      const r =
+        action === 'patch'
+          ? await patchMember(org.id, a.user.id, b.token, { role: 'staff' })
+          : await removeMember(org.id, a.user.id, b.token);
+      expectError(r, 403, 'forbidden');
+      expect(await memberships(org.id)).toEqual(before);
+      expect(await ownerCount(org.id)).toBe(1);
+    }
+  });
+
+  it('a request in flight when the target demoted the caller → 409 last_owner, membership unchanged (SPEC:150)', async () => {
+    const retriesBefore = transactionRetryCount();
+    for (const action of ['patch', 'delete'] as const) {
+      const { a, b, org } = await twoOwners();
+      // Timeline: B's request passes its access check while B is still an owner, then waits on the org lock. While it
+      // waits, A's demotion of B commits (written here exactly as changeRole writes it, under the same lock).
+      const lock = await holdOrgLock(org.id);
+      await lock.client.query(
+        "UPDATE memberships SET role = 'staff', role_changed_by = $3 WHERE org_id = $1 AND user_id = $2",
+        [org.id, b.user.id, a.user.id],
+      );
+      const pending =
+        action === 'patch'
+          ? patchMember(org.id, a.user.id, b.token, { role: 'staff' })
+          : removeMember(org.id, a.user.id, b.token);
+      await waitForLockWaiters(1);
+      await lock.commit();
+      const after = await memberships(org.id);
+      expectError(await pending, 409, 'last_owner');
+      expect(await memberships(org.id)).toEqual(after);
+      expect(after).toContainEqual({ user_id: a.user.id, role: 'owner', role_changed_by: null });
+      expect(after).toContainEqual({ user_id: b.user.id, role: 'staff', role_changed_by: a.user.id });
+      expect(await ownerCount(org.id)).toBe(1);
+    }
+    expect(transactionRetryCount()).toBe(retriesBefore);
+  });
+
+  it('a demoted owner acting on anyone but the sole owner who demoted them → 403', async () => {
+    const { a, b, org } = await twoOwners();
+    expect((await patchMember(org.id, b.user.id, a.token, { role: 'staff' })).statusCode).toBe(200);
+    const c = await createUser(app);
+    expect((await addMember(org.id, a.token, { email: c.user.email, role: 'staff' })).statusCode).toBe(201);
+    const before = await memberships(org.id);
+    expectError(await patchMember(org.id, a.user.id, c.token, { role: 'staff' }), 403, 'forbidden');
+    expectError(await patchMember(org.id, c.user.id, b.token, { role: 'owner' }), 403, 'forbidden');
+    expectError(await removeMember(org.id, c.user.id, b.token), 403, 'forbidden');
+    expect(await memberships(org.id)).toEqual(before);
   });
 
   it('a demote racing a remove of the other owner → one success; the loser gets 409 if demoted, 404 if removed', async () => {
@@ -950,6 +1047,14 @@ describe('a demoted owner loses owner rights immediately', () => {
     expect((await patchMember(org.id, owner.user.id, staff.token, { role: 'staff' })).statusCode).toBe(200);
     const newcomer = await createUser(app);
     expectError(await addMember(org.id, owner.token, { email: newcomer.user.email, role: 'staff' }), 403, 'forbidden');
+    // Removing or demoting the one who demoted you is 403 too: these requests started after the demotion
+    // (409 last_owner is only for requests in flight when it happened, D-019).
     expectError(await removeMember(org.id, staff.user.id, owner.token), 403, 'forbidden');
+    expectError(await patchMember(org.id, staff.user.id, owner.token, { role: 'staff' }), 403, 'forbidden');
+    // Any other owner action by the demoted owner is an ordinary staff action → 403.
+    const third = await createUser(app);
+    expect((await addMember(org.id, staff.token, { email: third.user.email, role: 'owner' })).statusCode).toBe(201);
+    expectError(await removeMember(org.id, staff.user.id, owner.token), 403, 'forbidden');
+    expectError(await removeMember(org.id, third.user.id, owner.token), 403, 'forbidden');
   });
 });

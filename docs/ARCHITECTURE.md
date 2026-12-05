@@ -378,7 +378,8 @@ keeps request bodies out of logs.
 
 The webhook worker checks its destination at registration and before sending, pins the resolved address for
 the connection, and signs the stored payload bytes. Delivery attempts use leases and
-`FOR UPDATE SKIP LOCKED`. See [webhook delivery](API.md#delivery) for retry and deduplication behavior.
+`FOR UPDATE SKIP LOCKED`, and run concurrently (at most 100 in flight per instance), so one slow receiver does not
+delay other webhooks' retries. See [webhook delivery](API.md#delivery) for retry and deduplication behavior.
 
 ## Performance
 
@@ -387,5 +388,25 @@ counters. The expiry sweeper checks up to 100 overdue orders per round and immed
 overdue holds on the ticket types they need. The ledger computes its summary over the caller's full visible scope
 while paging entries inside the same database snapshot.
 
-The release target is p95 below 500 ms per measured route at 50 concurrent clients on the seeded data set.
-See the [release gates](PLAN.md#release-gates-all-must-pass-before-ship-d-052) for the planned benchmark.
+The release target is p95 below 500 ms per measured route at 50 concurrent clients on the seeded data set
+(SPEC:347). `make load` measures it on an isolated, freshly seeded stack. See the README "Load results" section
+for the method.
+
+Measured on December 5, 2026, with 1 org, 100 events, 10,000 tickets (500 void) and 5,000 ledger entries
+(4,500 payments and 500 refunds). Each route ran for 30 s at 50 concurrent clients:
+
+| Route | Successful requests | Other statuses | Median | p95 | p99 |
+|---|---:|---:|---:|---:|---:|
+| `GET /api/events` | 65,126 | 0 | 20 ms | 31 ms | 62 ms |
+| `GET /api/events/{eventId}` | 206,764 | 0 | 6 ms | 12 ms | 29 ms |
+| `GET /api/orders/{orderId}` | 135,998 | 0 | 9 ms | 16 ms | 35 ms |
+| `GET /api/orgs/{orgId}/orders` | 56,197 | 0 | 25 ms | 36 ms | 51 ms |
+| `GET /api/orgs/{orgId}/events/{eventId}/attendees` | 63,983 | 0 | 20 ms | 37 ms | 62 ms |
+| `GET /api/orgs/{orgId}/ledger` | 56,456 | 0 | 25 ms | 39 ms | 58 ms |
+| `POST /api/events/{eventId}/orders` | 25,230 | 0 | 58 ms | 93 ms | 124 ms |
+
+After the run, [`load/verify.sql`](../load/verify.sql) returned no violating rows. It checks that `sold_count`
+equals the live tickets of each type, that `held_count` equals the units in pending orders (25,230 after the
+order-creation scenario), and that nothing is oversold. It also checks that every order ever paid has exactly one
+payment entry for its total, that ledger gross and refunded totals match orders and voided tickets, and that each
+refund equals the prices of its now-void tickets. No change to the code or indexes was needed to pass.

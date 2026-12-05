@@ -2,11 +2,12 @@ import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { errors } from '../../lib/errors.js';
 import { parseId } from '../../lib/ids.js';
 import { decodeCursor, parseLimit, toPage } from '../../lib/pagination.js';
-import { parseBody } from '../../lib/validate.js';
+import { parseBody, peekField } from '../../lib/validate.js';
 import { pool } from '../../db/pool.js';
 import { requireAuth } from '../../plugins/auth.js';
 import { loadOrgMember, orgMember, requireRole } from '../../plugins/org-access.js';
 import * as repo from './repo.js';
+import { email } from '../auth/schema.js';
 import { addMemberBody, createOrgBody, patchMemberBody } from './schema.js';
 import * as service from './service.js';
 
@@ -35,8 +36,12 @@ function pageQuery(request: FastifyRequest, secret: string, scope: string) {
 export async function orgRoutes(app: FastifyInstance) {
   const secret = app.secrets.cursorSecret;
   const member = { onRequest: requireAuth, preHandler: loadOrgMember };
-  const owner = { onRequest: requireAuth, preHandler: [loadOrgMember, requireRole('owner')] };
-  const ownerOnTarget = { onRequest: requireAuth, preHandler: [loadOrgMember, loadTargetMember, requireRole('owner')] };
+  // Owner only, by the role read when the request started. The loser of a mutual demotion that overlapped this
+  // request gets 409 last_owner from the service, under the org lock (D-019).
+  const allowTargetAction = async (request: FastifyRequest) => {
+    service.allowTargetAction(orgMember(request).role);
+  };
+  const ownerOnTarget = { onRequest: requireAuth, preHandler: [loadOrgMember, loadTargetMember, allowTargetAction] };
 
   app.post('/orgs', { onRequest: requireAuth }, async (request, reply) => {
     const body = parseBody(request, createOrgBody);
@@ -73,7 +78,12 @@ export async function orgRoutes(app: FastifyInstance) {
     return toPage(rows, limit, secret, scope, (r) => ({ t: r.t, id: r.id }), repo.toMember);
   });
 
-  app.post('/orgs/:orgId/members', owner, async (request, reply) => {
+  app.post('/orgs/:orgId/members', member, async (request, reply) => {
+    // D-083: a readable `email` is resolved (404) before the owner check (403) and before the other fields
+    // (400). Unreadable (bad JSON, missing, malformed email): 403 → 400. The write re-checks both under the org lock.
+    const ref = peekField(request, 'email', email);
+    if (ref) await service.precheckAddMember(ref.value);
+    await requireRole('owner')(request);
     const body = parseBody(request, addMemberBody);
     const { orgId, userId } = orgMember(request);
     return reply.code(201).send(await service.addMember(orgId, userId, body));
@@ -81,14 +91,14 @@ export async function orgRoutes(app: FastifyInstance) {
 
   app.patch('/orgs/:orgId/members/:userId', ownerOnTarget, async (request) => {
     const body = parseBody(request, patchMemberBody);
-    const { orgId, userId } = orgMember(request);
-    return service.changeRole(orgId, userId, request.targetUserId!, body.role);
+    const { orgId, userId, role } = orgMember(request);
+    return service.changeRole(orgId, userId, role, request.targetUserId!, body.role);
   });
 
   // No body: anything sent is ignored (D-050).
   app.delete('/orgs/:orgId/members/:userId', ownerOnTarget, async (request, reply) => {
-    const { orgId, userId } = orgMember(request);
-    await service.removeMember(orgId, userId, request.targetUserId!);
+    const { orgId, userId, role } = orgMember(request);
+    await service.removeMember(orgId, userId, role, request.targetUserId!);
     return reply.code(204).send();
   });
 }

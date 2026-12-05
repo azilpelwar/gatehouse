@@ -362,8 +362,10 @@ ordered by the org's `created_at` (oldest first).
 ### `POST /api/orgs/{orgId}/members` — owner
 Body `email` (string, valid email, ≤ 254 chars, matched case-insensitively), `role` (`"owner"` | `"staff"`), both required.
 - `201 {"user": {user}, "role": "staff"}` (the role that was sent)
-- Order: `401` → `404` (non-member caller) → `403 forbidden` (staff caller) → `400 validation_error` →
-  `404 not_found` (no user with that email, case-insensitive) → `409 already_member` (whatever the role)
+- Order: `401` → `404` (non-member caller) → `404 not_found` (`email` is a valid email but no user has it,
+  case-insensitive) → `403 forbidden` (staff caller) → `400 validation_error` → `409 already_member` (whatever the
+  role). If `email` is missing, malformed or not a string it can't be looked up, so staff get `403` and owners `400`
+  (D-083).
 
 ### `PATCH /api/orgs/{orgId}/members/{userId}` — owner
 Body `role` (`"owner"` | `"staff"`).
@@ -379,6 +381,9 @@ When two owners demote each other at the same moment, one succeeds and the other
 not 403, even though it has just been demoted by that other owner. A caller demoted in any other way while their
 request waited (by themselves or a third owner) gets `403`; one *removed* while waiting gets `404` (SPEC:67), so two
 owners removing each other at once give one `204` and one `404` (D-019).
+The `409` applies only to a request already in flight when the demotion committed, meaning its access check still
+saw the caller as an owner. A request that starts after the demotion gets `403 forbidden`, even against the sole
+owner who demoted the caller. A rejected request changes no membership.
 
 ---
 
@@ -411,9 +416,10 @@ Public routes, and buyers' access to their own orders and tickets, are not affec
 
 Root teams: owners only. Child teams: owners, or a `lead` of the parent or of any of its ancestors.
 - `201 {"team": {team}}`
-- `401` → `404` (org) → `403` (staff who leads no team) → `404` (parent unknown, other org, or not a UUID) →
-  `403` (lead: root team, i.e. `parent_team_id` absent or null, or parent outside their subtree) →
-  `400 validation_error` → `400 team_too_deep` (would be level 6)
+- `401` → `404` (org) → `404` (`parent_team_id` is a string but not a team of this org, a non-UUID included) →
+  `403` (not an owner and doesn't lead the parent or an ancestor; or not an owner and `parent_team_id` is absent or
+  null, i.e. a root team) → `400 validation_error`. A wrong-typed `parent_team_id` can't be looked up: `403` for
+  staff who lead no team, `400` otherwise (D-083). → `400 team_too_deep` (would be level 6)
 
 ### `GET /api/orgs/{orgId}/teams` — member
 `200` paginated list of `{team}` (all teams of the org, oldest first). · `401` · `404`
@@ -421,9 +427,12 @@ Root teams: owners only. Child teams: owners, or a `lead` of the parent or of an
 ### `PATCH /api/orgs/{orgId}/teams/{teamId}` — owner
 Body: `name` and/or `parent_team_id` (`null` makes it a root). Empty body → 200, unchanged (D-062).
 - `200 {"team": {team}}`
-- `401` → `404` (team unknown or other org) → `403` → `404` (parent) → `400 validation_error` →
+- `401` → `404` (team unknown or other org) → `404` (`parent_team_id` is a string but not a team of this org, a
+  non-UUID included) → `403` (not an owner) → `400 validation_error` →
   `400 team_cycle` (parent is the team itself or one of its descendants) → `400 team_too_deep` (any team of the
   moved subtree would end up below level 5)
+- A `parent_team_id` that is absent, `null` or not a string can't be looked up: non-owners get `403`, owners `400`
+  for a wrong type (D-083).
 
 ### `DELETE /api/orgs/{orgId}/teams/{teamId}` — owner
 - `204`; the team's memberships are removed with it
@@ -435,10 +444,11 @@ Body: `name` and/or `parent_team_id` (`null` makes it a root). Empty body → 20
 ### `POST /api/orgs/{orgId}/teams/{teamId}/members` — owner, or lead of this team or an ancestor
 Body `user_id` (string), `role` (`"lead"` | `"member"`), both required.
 - `201 {"team_id": "uuid", "user": {user}, "role": "lead"}`
-- `401` → `404` (team) → `403` (not owner, and doesn't lead this team or an ancestor) → `404` (`user_id` isn't a
-  member of the org: rule 1) → `403` (lead only: the user is in **no** team yet, since only an owner adds a user to
+- `401` → `404` (team) → `404` (`user_id` is a string but isn't a member of the org: rule 1) → `403` (not owner,
+  and doesn't lead this team or an ancestor) → `403` (lead only: the user is in **no** team yet, since only an owner adds a user to
   their first team; or the user is in no team of the lead's subtree) → `400 validation_error` (e.g. `role`) →
-  `409 already_member` (already in this team, whatever the role)
+  `409 already_member` (already in this team, whatever the role). A missing or wrong-typed `user_id` can't be looked
+  up: `403` for a caller who can't manage the team, `400` for one who can (D-083).
 - A user can be in several teams, with one role in each. Owners can be in teams too.
 
 ### `DELETE /api/orgs/{orgId}/teams/{teamId}/members/{userId}` — owner, or lead of this team or an ancestor
@@ -688,6 +698,9 @@ payable order, one succeeds and the others get `409 invalid_order_state`.
 ### `POST /api/orders/{orderId}/cancel` — order's buyer
 - `200 {"order": {order}}` status `cancelled`; inventory released immediately (waitlist first)
 - `401` → `404` → `403` (org member, not buyer) → `409 invalid_order_state` (not pending, or past `expires_at`)
+- The `UPDATE` that sets `cancelled` also checks `status = 'pending' AND expires_at > clock_timestamp()`. If the hold
+  runs out after the locked read, that statement changes no row and the request gets `409 invalid_order_state`. The order
+  stays `pending` with its hold, and nobody on the waitlist is promoted; expiry releases the hold later.
 
 ### `GET /api/orders/{orderId}` — buyer, or owner/staff of the event's org
 `200 {"order": {order}, "tickets": [...]}` · `401` · `404`. Codes included only if the caller is the buyer.

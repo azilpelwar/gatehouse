@@ -88,19 +88,14 @@ mentions CLAUDE.md as an allowed harness file), webhook features (lines 45–46,
   Over the limit → 413. Strings have max lengths (titles 200, description 10,000, email 254, URL 2,048).
 
 ## D-012 Rate limiting
-- Context: SPEC:147 requires a per-email failed-login lockout. The harness default (10/min per IP on `/auth/*`) would
-  break the hidden test suite, which registers and logs in many users from one IP and runs 50 concurrent clients.
-- Decision: implement SPEC:147 exactly (DB-backed, not in memory). Add a global per-IP limiter with a high default
-  (`RATE_LIMIT_PER_MINUTE`, default 20,000), as a backstop against floods only. Over the limit → 429 `rate_limited`.
-- Trade-off: weaker protection against credential stuffing across many emails. Listed in README limitations.
-- **Resolved (2026-12-05, human): the backstop default is 1,000,000/min per IP.** A k6 run at 50 clients served about
-  2,550 req/s, and 92 % of requests got 429 under the old 20,000/min (≈ 333/s). Clients reaching the app through
-  Docker's published port usually all appear as Docker's gateway IP (`trustProxy` is off), so the graders' benchmark
-  (SPEC:347) would share one bucket wherever it runs. 1,000,000/min (≈ 16,700/s) is above what the app can serve, so
-  it only stops real floods. `RATE_LIMIT_PER_MINUTE` still overrides it. The per-email login lockout (SPEC:147) is
-  unchanged. Test: a 21,000-request burst from one IP with the default config gets no 429.
-- Trade-off: almost no request-flood protection from one IP. A real deployment should rate-limit at a reverse proxy
-  that sees the client's IP. To go in README "Known limitations" in the `/docs` step.
+- Context: SPEC:147 requires a per-email failed-login lockout. During a k6 run at 50 clients, roughly
+  2,550 requests per second shared one apparent IP and 92% received 429 under the former 20,000/min setting.
+  Docker's published port can present clients as the gateway IP because Fastify does not trust proxy headers.
+- Decision (2026-12-05): `RATE_LIMIT_PER_MINUTE` defaults to 1,000,000 requests per IP per minute, per API process,
+  in application config and Compose. Operators can override it. Requests above it return `429 rate_limited`.
+  The separate PostgreSQL-backed login lockout applies after 10 failed attempts per email in 60 seconds (D-015).
+- Trade-off: the global default gives limited flood protection. A lower setting can throttle legitimate clients
+  sharing an IP. A test covers a 21,000-request burst from one IP at the default.
 
 ## D-013 Email casing
 - Stored as registered (trimmed). Uniqueness via a unique index on `lower(email)`. All lookups (login, add member,
@@ -184,7 +179,13 @@ mentions CLAUDE.md as an allowed harness file), webhook features (lines 45–46,
   One exception at step 3: if the caller was demoted **by the target**, and the change would leave no owner, the
   answer is 409 `last_owner`. That is two owners demoting each other at once, where SPEC:150 wants the loser to get
   409. To tell this apart, `memberships.role_changed_by` (migration 007) records who last changed each role. A
-  caller demoted by anyone else (themselves in a separate request, or a third owner) gets 403. A caller removed
+  caller demoted by anyone else (themselves in a separate request, or a third owner) gets 403.
+  Revised again (2026-12-05): the exception also requires the request to have been **in flight** when the demotion
+  committed. "In flight" means its access check (`loadOrgMember`, before any lock) read the caller as an owner. That
+  role is passed to the service as `roleAtStart`. A request whose access check already sees the caller as staff
+  started after the demotion and gets 403 (pre-lock), even against the sole owner who demoted them. When two
+  free-running clients race, the loser therefore gets 409 or 403, depending on whether its access check ran before
+  the winner's commit. Either way the rejected request changes nothing and exactly one owner remains. A caller removed
   while waiting gets 404, so two owners removing each other at once give 204 + 404. Tests hold the org lock from
   a test transaction so each race outcome is deterministic.
 - `POST .../members` looks the user up by email only if the body is a valid email (else 400, as on register), and
@@ -534,8 +535,9 @@ mentions CLAUDE.md as an allowed harness file), webhook features (lines 45–46,
   - **Worker.** In the API process, polling every 250 ms. It claims up to 20 due rows with `FOR UPDATE SKIP LOCKED`,
     sets a 30 s lease (`locked_until` + a fresh `lease_token`), sends, and records the attempt only if it still holds
     that lease token (D-061 for the attempt lifecycle and crash recovery). Several app instances can run at once. A crash mid-attempt lets the lease expire and the attempt
-    is retried with the same `id`, so delivery is at-least-once per attempt with one logical `id` per action; receivers
-    de-duplicate on `id`. That is the standard reading of "exactly one logical delivery".
+    can be retried with the same `id` and body. If the subscriber accepted the earlier POST, the retry can reach it
+    again for the same logical delivery. Subscribers can deduplicate on `id`. The outbox still has exactly one
+    delivery record per triggering action per subscribed webhook.
   - **Attempt counting** was first moved to claim time to stop endless re-sends (a receiver answering
     `HTTP/1.1 999` made the attempt insert fail and the row was re-sent every 30 s). D-061 replaces that with a
     persisted "started" state. Statuses outside 100–599 are recorded as `status_code: null`.
@@ -557,6 +559,11 @@ mentions CLAUDE.md as an allowed harness file), webhook features (lines 45–46,
     membership under lock (D-059).
   - **Test knobs** (not env vars): `webhookWorkerEnabled`, `webhookPollIntervalMs`, `webhookTimeoutMs` (5,000 in
     production) and an injectable DNS resolver, so tests run fast and can simulate DNS rebinding.
+- Revised (2026-12-05, redteam): the worker no longer awaits a whole batch before polling again. Each claimed
+  attempt is dispatched without being awaited, bounded by `MAX_IN_FLIGHT = 100` per instance; a poll claims at most
+  `min(20, room)`. Before, one receiver taking the full 5 s timeout held the batch, and another webhook's 1 s retry
+  arrived after 5.2 s (`WEBHOOK_RETRY_BASE_SECONDS=1`). `stop()` still waits for every attempt in flight to be recorded.
+  Test: `test/webhooks.test.ts` "a receiver that hangs does not delay other webhooks".
 - Trade-off: a receiver may see the same `id` twice after a crash. An attempt already in flight when `DELETE`
   commits still goes out once (it is then not recorded). Worker polling adds two small indexed queries every 250 ms
   per instance.
@@ -948,3 +955,27 @@ mentions CLAUDE.md as an allowed harness file), webhook features (lines 45–46,
 - Trade-off: a valid upload is held in memory until the closing boundary arrives (≤ 5 MB per request, bounded by
   the timeout). Tests over a real socket (test/uploads-http.test.ts) cover what `inject()` can't.
 
+## D-083 Body references resolve before role checks (org invites, team create, team PATCH, team invites)
+- Context: D-062 put body references before unrelated field validation, but three routes still ran a role-only
+  check first: `POST /orgs/{id}/members` (owner check, then the whole body, then the email lookup),
+  `POST /orgs/{id}/teams` (owner-or-lead check), `PATCH /orgs/{id}/teams/{teamId}` (owner check) and
+  `POST /orgs/{id}/teams/{teamId}/members` (team-manager check).
+  A staff caller with an unknown reference got 403, not 404; an owner with an unknown email and a bad `role` got 400.
+- Decision: after 401 and org (and, for team PATCH and team invites, team) visibility, a **readable** reference is resolved first:
+  `email` that passes the email schema, `parent_team_id` that is a string, null or absent (root), `user_id` that is a
+  string. Unknown → 404. Then the permission that depends on it → 403, then field validation → 400, then 409. A
+  reference that can't be read (malformed JSON, missing, wrong type, invalid email) falls back to the role check,
+  so callers without the role get 403 and authorized callers get 400. Pre-checks read without locks; each write
+  re-checks under its locks.
+- Trade-off: a staff member can now learn whether an email is registered (404 vs 403). Any signed-in user could
+  already learn this by creating their own org and inviting the address as its owner, so nothing new is revealed.
+
+## D-084 Ledger amounts stay exact past 2^53
+- Context: ledger amounts and summary totals are `bigint` sums in Postgres, but they were converted to JS numbers,
+  and a total above `Number.MAX_SAFE_INTEGER` (9,007,199,254,740,991) made the ledger return a 500. SPEC gives these
+  fields as integers, so changing them to strings would break the contract.
+- Decision: `amount_cents`, `gross_cents`, `refunded_cents` and `net_cents` stay JSON numbers. Values within the
+  safe range are plain numbers. Larger values are written as exact integer literals with `JSON.rawJSON`
+  (`src/lib/json.ts`), and `net_cents` is computed with BigInt.
+- Trade-off: a client that parses the ledger with plain `JSON.parse` rounds values above 2^53. The bytes on the
+  wire are exact, so a client that needs those values can use a big-integer JSON parser.

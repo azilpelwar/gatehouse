@@ -1,4 +1,5 @@
 import type { Db } from '../../db/pool.js';
+import { exactInt, type ExactInt } from '../../lib/json.js';
 import type { CursorPosition } from '../../lib/pagination.js';
 import type { TicketRow } from '../orders/repo.js';
 
@@ -31,7 +32,8 @@ export type LedgerEntry = {
   org_id: string;
   order_id: string;
   type: LedgerType;
-  amount_cents: number;
+  /** Exact even beyond 2^53 (D-084). */
+  amount_cents: ExactInt;
   created_at: string;
 };
 
@@ -55,7 +57,7 @@ export function toLedgerEntry(row: LedgerRow): LedgerEntry {
     org_id: row.org_id,
     order_id: row.order_id,
     type: row.type,
-    amount_cents: centsToNumber(row.amount_cents),
+    amount_cents: exactInt(row.amount_cents),
     created_at: row.created_at.toISOString(),
   };
 }

@@ -1,0 +1,84 @@
+{
+  "finished_at": "2026-12-05T21:53:43.830Z",
+  "vus": 50,
+  "duration_s_per_route": 30,
+  "routes": [
+    {
+      "route": "events_list",
+      "ok": 65126,
+      "unexpected": 0,
+      "med_ms": 19.955979,
+      "p95_ms": 31.414718499999996,
+      "p99_ms": 62.11996924999997,
+      "max_ms": 516.386917,
+      "pass": true
+    },
+    {
+      "route": "event_detail",
+      "ok": 206764,
+      "unexpected": 0,
+      "med_ms": 5.781709,
+      "p95_ms": 11.921258849999996,
+      "p99_ms": 28.75251957999999,
+      "max_ms": 329.247917,
+      "pass": true
+    },
+    {
+      "route": "order_detail",
+      "ok": 135998,
+      "unexpected": 0,
+      "med_ms": 9.3499995,
+      "p95_ms": 16.07739994999999,
+      "p99_ms": 35.39914749999997,
+      "max_ms": 451.905083,
+      "pass": true
+    },
+    {
+      "route": "org_orders",
+      "ok": 56197,
+      "unexpected": 0,
+      "med_ms": 24.845417,
+      "p95_ms": 35.51239179999999,
+      "p99_ms": 50.97538603999998,
+      "max_ms": 106.577458,
+      "pass": true
+    },
+    {
+      "route": "attendees",
+      "ok": 63983,
+      "unexpected": 0,
+      "med_ms": 20.09875,
+      "p95_ms": 37.30639169999998,
+      "p99_ms": 62.446179619999974,
+      "max_ms": 389.969959,
+      "pass": true
+    },
+    {
+      "route": "ledger",
+      "ok": 56456,
+      "unexpected": 0,
+      "med_ms": 24.925521,
+      "p95_ms": 38.701781499999996,
+      "p99_ms": 57.54775419999996,
+      "max_ms": 380.144959,
+      "pass": true
+    },
+    {
+      "route": "order_create",
+      "ok": 25230,
+      "unexpected": 0,
+      "med_ms": 57.703771,
+      "p95_ms": 93.04968314999999,
+      "p99_ms": 123.51911107,
+      "max_ms": 202.259667,
+      "pass": true
+    }
+  ],
+  "unexpected_by_status": {},
+  "checks": {
+    "passes": 609754,
+    "fails": 0
+  },
+  "failed_thresholds": [],
+  "pass": true
+}

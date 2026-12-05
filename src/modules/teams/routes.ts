@@ -33,7 +33,7 @@ async function loadTeamTarget(request: FastifyRequest): Promise<void> {
   request.teamTargetId = userId;
 }
 
-/** Team create: owners, and leads (for child teams under their subtree). Anyone else → 403 before the body. */
+/** Team create when `parent_team_id` can't be read: owners, and leads (child teams only). Anyone else → 403. */
 async function requireOwnerOrLead(request: FastifyRequest): Promise<void> {
   const access = await callerAccess(request);
   if (access.role !== 'owner' && !isLead(access)) throw errors.forbidden();
@@ -55,21 +55,20 @@ export async function teamRoutes(app: FastifyInstance) {
   const onTeam = { onRequest: requireAuth, preHandler: [loadOrgMember, loadTeam] };
   const position = (r: { t: string; id: string }) => ({ t: r.t, id: r.id });
 
-  app.post(
-    '/orgs/:orgId/teams',
-    { onRequest: requireAuth, preHandler: [loadOrgMember, requireOwnerOrLead] },
-    async (request, reply) => {
-      // D-062: when the parent can be read (absent/null = root, or an id string), 404 → 403 come before field 400s.
-      const raw = peekBody(request);
-      const parent = peekField(request, 'parent_team_id', idRef.nullable());
-      if (raw && (parent || !Object.hasOwn(raw, 'parent_team_id'))) {
-        await service.precheckCreateTeam(orgMember(request), await callerAccess(request), parent?.value ?? null);
-      }
-      const body = parseBody(request, createTeamBody);
-      const team = await service.createTeam(orgMember(request), body);
-      return reply.code(201).send({ team });
-    },
-  );
+  app.post('/orgs/:orgId/teams', member, async (request, reply) => {
+    // D-062: when the parent can be read (absent/null = root, or an id string), its 404 and the 403 that depends on
+    // it come before any role-only 403 and before field 400s. Unreadable (bad JSON, wrong type): 403 → 400.
+    const raw = peekBody(request);
+    const parent = peekField(request, 'parent_team_id', idRef.nullable());
+    if (raw && (parent || !Object.hasOwn(raw, 'parent_team_id'))) {
+      await service.precheckCreateTeam(orgMember(request), await callerAccess(request), parent?.value ?? null);
+    } else {
+      await requireOwnerOrLead(request);
+    }
+    const body = parseBody(request, createTeamBody);
+    const team = await service.createTeam(orgMember(request), body);
+    return reply.code(201).send({ team });
+  });
 
   app.get('/orgs/:orgId/teams', member, async (request) => {
     const { orgId } = orgMember(request);
@@ -79,16 +78,14 @@ export async function teamRoutes(app: FastifyInstance) {
     return toPage(rows, limit, secret, scope, position, repo.toTeam);
   });
 
-  app.patch(
-    '/orgs/:orgId/teams/:teamId',
-    { onRequest: requireAuth, preHandler: [loadOrgMember, loadTeam, requireRole('owner')] },
-    async (request) => {
-      const parent = peekField(request, 'parent_team_id', idRef);
-      if (parent) await service.precheckParent(orgMember(request).orgId, parent.value);
-      const body = parseBody(request, patchTeamBody);
-      return { team: await service.patchTeam(orgMember(request), request.teamId!, body) };
-    },
-  );
+  app.patch('/orgs/:orgId/teams/:teamId', onTeam, async (request) => {
+    // D-083: a readable (string) `parent_team_id` is resolved (404) before the owner check (403) and the fields (400).
+    const parent = peekField(request, 'parent_team_id', idRef);
+    if (parent) await service.precheckParent(orgMember(request).orgId, parent.value);
+    await requireRole('owner')(request);
+    const body = parseBody(request, patchTeamBody);
+    return { team: await service.patchTeam(orgMember(request), request.teamId!, body) };
+  });
 
   // No body: anything sent is ignored (D-050).
   app.delete(
@@ -108,18 +105,17 @@ export async function teamRoutes(app: FastifyInstance) {
     return toPage(rows, limit, secret, scope, position, repo.toTeamMember);
   });
 
-  app.post(
-    '/orgs/:orgId/teams/:teamId/members',
-    { onRequest: requireAuth, preHandler: [loadOrgMember, loadTeam, requireTeamManager] },
-    async (request, reply) => {
-      const user = peekField(request, 'user_id', idRef);
-      if (user) {
-        await service.precheckAddMember(orgMember(request), await callerAccess(request), request.teamId!, user.value);
-      }
-      const body = parseBody(request, addTeamMemberBody);
-      return reply.code(201).send(await service.addTeamMember(orgMember(request), request.teamId!, body));
-    },
-  );
+  app.post('/orgs/:orgId/teams/:teamId/members', onTeam, async (request, reply) => {
+    // D-062: a readable `user_id` is resolved (404) before the manager check (403); otherwise 403 → 400.
+    const user = peekField(request, 'user_id', idRef);
+    if (user) {
+      await service.precheckAddMember(orgMember(request), await callerAccess(request), request.teamId!, user.value);
+    } else {
+      await requireTeamManager(request);
+    }
+    const body = parseBody(request, addTeamMemberBody);
+    return reply.code(201).send(await service.addTeamMember(orgMember(request), request.teamId!, body));
+  });
 
   // No body: anything sent is ignored (D-050).
   app.delete(

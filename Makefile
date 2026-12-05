@@ -35,8 +35,8 @@ redteam:       ## black-box attacks on the running app (written by /redteam; mak
 	@[ -x redteam/run.sh ] || { echo "No redteam/run.sh yet: run /redteam in Claude Code first."; exit 1; }
 	./redteam/run.sh
 
-load:          ## k6 load test against a running app (make up first)
-	docker run --rm -i -e BASE_URL=$(BASE_URL) grafana/k6 run - < load/smoke.js
+load:          ## SPEC:347 benchmark on an isolated seeded stack (own compose project + volume); see load/bench.sh
+	./load/bench.sh
 
 fresh-clone:   ## prove a fresh clone starts with only `docker compose up`
 	./scripts/fresh-clone-check.sh

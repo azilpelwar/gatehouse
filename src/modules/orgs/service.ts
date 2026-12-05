@@ -54,6 +54,11 @@ async function lockOrgAsOwner(client: pg.PoolClient, orgId: string, callerId: st
 }
 
 /** 404 for an unknown email, 409 already_member whatever the role (SPEC:149). */
+/** POST /orgs/{id}/members with a readable `email`: 404 unless a user has it (read without locks; addMember re-checks). */
+export async function precheckAddMember(email: string): Promise<void> {
+  if (!(await findUserByEmail(pool, email))) throw errors.notFound('No user with this email');
+}
+
 export async function addMember(orgId: string, callerId: string, body: AddMemberBody): Promise<repo.Member> {
   return withTransaction(async (client) => {
     await lockOrgAsOwner(client, orgId, callerId);
@@ -67,18 +72,29 @@ export async function addMember(orgId: string, callerId: string, body: AddMember
 }
 
 /**
+ * Pre-lock role check for PATCH/DELETE on a member (D-019). `role` is the caller's role as read when the request
+ * started (loadOrgMember). Only an owner passes: a caller who was already demoted when their request started gets
+ * 403, even if the one who demoted them is now the last owner.
+ */
+export function allowTargetAction(role: Role): void {
+  if (role !== 'owner') throw errors.forbidden();
+}
+
+/**
  * Under the org lock, re-checks in this order (D-019):
  * 1. caller still a member, else 404: someone removed them while they waited (SPEC:67);
  * 2. target still a member, else 404;
- * 3. caller still an owner, else 403, with one exception: if the target is the one who demoted the caller, and the
- *    change would leave the org without an owner, it is 409 last_owner. That is two owners demoting each other at
- *    once (SPEC:150). A caller demoted by anyone else (themselves, a third owner) gets 403 as usual;
+ * 3. caller still an owner, else 403, with one exception: the caller was an owner when the request started
+ *    (`roleAtStart`), the target demoted them while the request was in flight, and the change would leave the org
+ *    without an owner → 409 last_owner. That is two owners demoting each other at once (SPEC:150). A request that
+ *    started after the demotion, or a caller demoted by anyone else, gets 403;
  * 4. last owner → 409 last_owner.
  */
 async function lockTarget(
   client: pg.PoolClient,
   orgId: string,
   callerId: string,
+  roleAtStart: Role,
   targetId: string,
   leavesOwnership: boolean,
 ): Promise<repo.Member> {
@@ -90,7 +106,9 @@ async function lockTarget(
   const wouldLeaveNoOwner = async () =>
     target.role === 'owner' && leavesOwnership && (await repo.countOwners(client, orgId)) <= 1;
   if (caller.role !== 'owner') {
-    if (caller.role_changed_by === targetId && callerId !== targetId && (await wouldLeaveNoOwner())) {
+    const demotedByTargetInFlight =
+      roleAtStart === 'owner' && caller.role_changed_by === targetId && callerId !== targetId;
+    if (demotedByTargetInFlight && (await wouldLeaveNoOwner())) {
       throw lastOwner();
     }
     throw errors.forbidden();
@@ -99,17 +117,29 @@ async function lockTarget(
   return target;
 }
 
-export async function changeRole(orgId: string, callerId: string, targetId: string, role: Role): Promise<repo.Member> {
+/** `roleAtStart`: the caller's role read when the request started, before any lock (loadOrgMember). */
+export async function changeRole(
+  orgId: string,
+  callerId: string,
+  roleAtStart: Role,
+  targetId: string,
+  role: Role,
+): Promise<repo.Member> {
   return withTransaction(async (client) => {
-    const target = await lockTarget(client, orgId, callerId, targetId, role !== 'owner');
+    const target = await lockTarget(client, orgId, callerId, roleAtStart, targetId, role !== 'owner');
     if (target.role !== role) await repo.updateRole(client, orgId, targetId, role, callerId);
     return { user: target.user, role };
   });
 }
 
-export async function removeMember(orgId: string, callerId: string, targetId: string): Promise<void> {
+export async function removeMember(
+  orgId: string,
+  callerId: string,
+  roleAtStart: Role,
+  targetId: string,
+): Promise<void> {
   await withTransaction(async (client) => {
-    await lockTarget(client, orgId, callerId, targetId, true);
+    await lockTarget(client, orgId, callerId, roleAtStart, targetId, true);
     await repo.deleteMembership(client, orgId, targetId);
   });
 }

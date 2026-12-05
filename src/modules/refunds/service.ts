@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { exactInt, type ExactInt } from '../../lib/json.js';
 import { pool, withTransaction } from '../../db/pool.js';
 import { AppError, errors } from '../../lib/errors.js';
 import { isUuid, sortedIds } from '../../lib/ids.js';
@@ -152,7 +153,8 @@ export async function createRefund(input: CreateRefundInput): Promise<StoredResp
 
 // ---- Ledger (SPEC:263–266, D-047, CR-1.26) ----
 
-export type LedgerSummary = { gross_cents: number; refunded_cents: number; net_cents: number };
+/** Sums over every visible entry: exact JSON integers even past 2^53 (D-084). */
+export type LedgerSummary = { gross_cents: ExactInt; refunded_cents: ExactInt; net_cents: ExactInt };
 
 /**
  * `limit + 1` entries for toPage, plus the summary over the same filter, read in one REPEATABLE READ snapshot so
@@ -168,8 +170,16 @@ export function listLedger(
     await repo.beginReadOnlySnapshot(client);
     const rows = await repo.listLedger(client, orgId, teams, limit + 1, after);
     const sums = await repo.ledgerSummary(client, orgId, teams);
-    const gross = repo.centsToNumber(sums.gross);
-    const refunded = repo.centsToNumber(sums.refunded);
-    return { rows, summary: { gross_cents: gross, refunded_cents: refunded, net_cents: gross - refunded } };
+    // BigInt arithmetic: the sums can exceed Number.MAX_SAFE_INTEGER, and net must stay exact too.
+    const gross = BigInt(sums.gross);
+    const refunded = BigInt(sums.refunded);
+    return {
+      rows,
+      summary: {
+        gross_cents: exactInt(gross),
+        refunded_cents: exactInt(refunded),
+        net_cents: exactInt(gross - refunded),
+      },
+    };
   });
 }

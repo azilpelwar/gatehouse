@@ -1,0 +1,12 @@
+# load/verify.sql after the benchmark run of 2026-12-05T21:53:44Z
+# violating rows: 0
+== 1. sold_count = live tickets (valid or checked_in) of the type
+== 2. held_count = units in pending orders of the type
+== 3. no oversell: sold + held <= quantity
+== 4. every order that was ever paid has exactly one payment entry, of its total
+== 5. no payment entry for an order that was never paid
+== 6. per org: gross = totals of orders ever paid; refunded = prices of tickets voided by a refund
+== 7. each refund entry equals its refund, and every refunded ticket is void
+== 8. orders with tickets are paid / partially_refunded / refunded; pending orders have none
+== summary (not a check)
+100 | 10000 | 500 | 5000 | 25230 | 25230

@@ -1075,6 +1075,188 @@ describe('precedence: references are checked before unrelated field validation (
   });
 });
 
+describe('precedence: body references are resolved before the role check (D-083)', () => {
+  const count = async (sql: string, params: unknown[]) =>
+    (await pool.query<{ n: number }>(`SELECT count(*)::int AS n FROM ${sql}`, params)).rows[0]!.n;
+  const membersUrl = (org: Org, t: Team) => `${org.base}/teams/${t.id}/members`;
+
+  it('team create: staff who leads nothing with an unknown or cross-org parent → 404 (was 403)', async () => {
+    const org = await newOrg();
+    const staff = await org.staff();
+    const foreign = await team(await newOrg(), 'Elsewhere');
+    for (const parent of [UNKNOWN_ID, foreign.id, 'not-a-uuid']) {
+      expectError(await createTeam(org, staff.token, { name: 'X', parent_team_id: parent }), 404, 'not_found');
+      expectError(await createTeam(org, staff.token, { name: '', parent_team_id: parent }), 404, 'not_found');
+    }
+    expect(await count('teams WHERE org_id = $1', [org.orgId])).toBe(0);
+  });
+
+  it('team create: 401 first; a known parent the caller may not use → 403; a wrong-typed parent → 400 for an owner, 403 for staff', async () => {
+    const org = await newOrg();
+    const t = await team(org, 'T');
+    const staff = await org.staff();
+    expectError(
+      await req('POST', `${org.base}/teams`, undefined, { name: 'X', parent_team_id: UNKNOWN_ID }),
+      401,
+      'unauthenticated',
+    );
+    expectError(await createTeam(org, staff.token, { name: 'X', parent_team_id: t.id }), 403, 'forbidden');
+    expectError(await createTeam(org, staff.token, { name: '', parent_team_id: t.id }), 403, 'forbidden');
+    for (const parent of [5, ['x'], { id: t.id }]) {
+      expectError(
+        await createTeam(org, org.owner.token, { name: 'X', parent_team_id: parent }),
+        400,
+        'validation_error',
+      );
+      expectError(await createTeam(org, staff.token, { name: 'X', parent_team_id: parent }), 403, 'forbidden');
+    }
+    expect(await count('teams WHERE org_id = $1', [org.orgId])).toBe(1);
+  });
+
+  it('team invite: a caller who cannot manage the team, with a user_id that is no org member → 404 (was 403)', async () => {
+    const org = await newOrg();
+    const a = await team(org, 'A');
+    const b = await team(org, 'B');
+    const staff = await org.staff();
+    const leadB = await org.staff();
+    await join(org, b, leadB, 'lead');
+    const outsider = await person();
+    for (const token of [staff.token, leadB.token]) {
+      for (const userId of [outsider.id, UNKNOWN_ID, 'nope']) {
+        expectError(
+          await req('POST', membersUrl(org, a), token, { user_id: userId, role: 'member' }),
+          404,
+          'not_found',
+        );
+        expectError(await req('POST', membersUrl(org, a), token, { user_id: userId, role: 'boss' }), 404, 'not_found');
+      }
+    }
+    expect(await count('team_memberships WHERE team_id = $1', [a.id])).toBe(0);
+  });
+
+  it('team invite: 401 and the team 404 first; a known user the caller may not add → 403; a wrong-typed user_id → 400 for a manager, 403 otherwise', async () => {
+    const org = await newOrg();
+    const a = await team(org, 'A');
+    const staff = await org.staff();
+    const target = await org.staff();
+    const outsider = await person();
+    expectError(
+      await req('POST', membersUrl(org, a), undefined, { user_id: outsider.id, role: 'member' }),
+      401,
+      'unauthenticated',
+    );
+    expectError(
+      await req('POST', membersUrl(org, { ...a, id: UNKNOWN_ID }), staff.token, {
+        user_id: outsider.id,
+        role: 'member',
+      }),
+      404,
+      'not_found',
+    );
+    expectError(
+      await req('POST', membersUrl(org, a), staff.token, { user_id: target.id, role: 'member' }),
+      403,
+      'forbidden',
+    );
+    expectError(
+      await req('POST', membersUrl(org, a), staff.token, { user_id: target.id, role: 'boss' }),
+      403,
+      'forbidden',
+    );
+    for (const userId of [5, null, ['x']]) {
+      expectError(
+        await req('POST', membersUrl(org, a), org.owner.token, { user_id: userId, role: 'member' }),
+        400,
+        'validation_error',
+      );
+      expectError(
+        await req('POST', membersUrl(org, a), staff.token, { user_id: userId, role: 'member' }),
+        403,
+        'forbidden',
+      );
+    }
+    expectError(
+      await req('POST', membersUrl(org, a), org.owner.token, { user_id: target.id, role: 'boss' }),
+      400,
+      'validation_error',
+    );
+    expect(await count('team_memberships WHERE team_id = $1', [a.id])).toBe(0);
+  });
+});
+
+describe('PATCH /api/orgs/{orgId}/teams/{teamId}: parent resolved before the owner check (D-083)', () => {
+  const teamRows = async (orgId: string) =>
+    (await pool.query('SELECT id, name, parent_team_id FROM teams WHERE org_id = $1 ORDER BY id', [orgId])).rows;
+
+  it('staff: unknown or cross-org parent → 404, valid parent → 403; nothing changes', async () => {
+    const org = await newOrg();
+    const a = await team(org, 'A');
+    const b = await team(org, 'B');
+    const foreign = await team(await newOrg(), 'Elsewhere');
+    const staff = await org.staff();
+    const before = await teamRows(org.orgId);
+    for (const parent of [UNKNOWN_ID, 'not-a-uuid', foreign.id]) {
+      expectError(
+        await req('PATCH', `${org.base}/teams/${a.id}`, staff.token, { parent_team_id: parent }),
+        404,
+        'not_found',
+      );
+      // Also ahead of an unrelated invalid field.
+      expectError(
+        await req('PATCH', `${org.base}/teams/${a.id}`, staff.token, { parent_team_id: parent, name: '' }),
+        404,
+        'not_found',
+      );
+    }
+    expectError(
+      await req('PATCH', `${org.base}/teams/${a.id}`, staff.token, { parent_team_id: b.id }),
+      403,
+      'forbidden',
+    );
+    expectError(
+      await req('PATCH', `${org.base}/teams/${a.id}`, staff.token, { parent_team_id: b.id, name: '' }),
+      403,
+      'forbidden',
+    );
+    expect(await teamRows(org.orgId)).toEqual(before);
+  });
+
+  it('401 and the target-team 404 still come first; a wrong-typed parent is 400 for an owner, 403 for staff', async () => {
+    const org = await newOrg();
+    const a = await team(org, 'A');
+    const staff = await org.staff();
+    const before = await teamRows(org.orgId);
+    expectError(
+      await req('PATCH', `${org.base}/teams/${a.id}`, undefined, { parent_team_id: UNKNOWN_ID }),
+      401,
+      'unauthenticated',
+    );
+    expectError(
+      await req('PATCH', `${org.base}/teams/${UNKNOWN_ID}`, staff.token, { parent_team_id: a.id }),
+      404,
+      'not_found',
+    );
+    for (const parent of [5, ['x'], { id: a.id }]) {
+      expectError(
+        await req('PATCH', `${org.base}/teams/${a.id}`, org.owner.token, { parent_team_id: parent }),
+        400,
+        'validation_error',
+      );
+      expectError(
+        await req('PATCH', `${org.base}/teams/${a.id}`, staff.token, { parent_team_id: parent }),
+        403,
+        'forbidden',
+      );
+    }
+    expectError(
+      await req('PATCH', `${org.base}/teams/${a.id}`, staff.token, { parent_team_id: null }),
+      403,
+      'forbidden',
+    );
+    expect(await teamRows(org.orgId)).toEqual(before);
+  });
+});
+
 describe('team moves vs event writes that depend on the hierarchy (L2c, D-064)', () => {
   const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
   async function waitForLockWaiters(n: number) {

@@ -157,7 +157,10 @@ export async function precheckParent(orgId: string, parent: string): Promise<voi
   if (!(await findTeamRef(pool, orgId, parent))) throw parentNotFound();
 }
 
-/** POST /teams/{id}/members with a string `user_id`: 404 unless an org member, then the lead limits (403). */
+/**
+ * POST /teams/{id}/members with a string `user_id`: 404 unless an org member, then 403 unless the caller manages the
+ * team, then the lead limits (403).
+ */
 export async function precheckAddMember(
   caller: OrgMember,
   access: Access,
@@ -167,6 +170,7 @@ export async function precheckAddMember(
   const userId = isUuid(userRef) ? userRef.toLowerCase() : undefined;
   if (!userId || !(await findRole(pool, caller.orgId, userId)))
     throw errors.notFound('No org member with this user_id');
+  if (!canManageTeam(access, teamId)) throw errors.forbidden();
   await checkLeadMayAdd(pool, caller, access, teamId, userId);
 }
 
