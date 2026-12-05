@@ -78,6 +78,7 @@ export type TicketRow = {
   checked_in_at: Date | null;
   created_at: Date;
 };
+export type TicketListRow = TicketRow & { t: string };
 
 /** What order creation needs from the event, locked at L2. `starts_at_us`: epoch microseconds as text (D-058). */
 export type OrderEventRow = { id: string; org_id: string; status: EventStatus; starts_at_us: string };
@@ -296,6 +297,15 @@ export async function addSold(db: Db, items: Delta[]): Promise<void> {
   );
 }
 
+/** Convert holds to sold inventory in one update. Caller holds the L3 locks. */
+export async function sellHeld(db: Db, items: Delta[]): Promise<void> {
+  await db.query(
+    `UPDATE ticket_types t SET held_count = t.held_count - x.q, sold_count = t.sold_count + x.q
+       FROM unnest($1::uuid[], $2::int[]) AS x(id, q) WHERE t.id = x.id`,
+    deltaArrays(items),
+  );
+}
+
 // ---- Orders ----
 
 /**
@@ -386,6 +396,28 @@ export async function setOrderStatus(db: Db, orderId: string, status: OrderStatu
     status,
   ]);
   return rows[0]!;
+}
+
+/** Caller holds the L4 lock. Use the same clock reading to enforce expiry and record payment. */
+export async function markOrderPaid(db: Db, orderId: string, buyerId: string): Promise<OrderRow | undefined> {
+  const { rows } = await db.query<OrderRow>(
+    `WITH payment_time AS MATERIALIZED (SELECT clock_timestamp() AS ts)
+     UPDATE orders o SET status = 'paid', paid_at = payment_time.ts, card_last4 = '4242'
+      FROM payment_time
+      WHERE o.id = $1 AND o.user_id = $2 AND o.status = 'pending'
+        AND o.expires_at > payment_time.ts
+      RETURNING ${ORDER_COLS}`,
+    [orderId, buyerId],
+  );
+  return rows[0];
+}
+
+export async function insertPayment(db: Db, order: OrderRow): Promise<void> {
+  await db.query(`INSERT INTO ledger_entries (org_id, order_id, type, amount_cents) VALUES ($1, $2, 'payment', $3)`, [
+    order.org_id,
+    order.id,
+    order.total_cents,
+  ]);
 }
 
 export async function findOrder(db: Db, orderId: string): Promise<OrderRow | undefined> {
@@ -510,5 +542,26 @@ export async function listOrderTickets(db: Db, orderId: string): Promise<TicketR
     `SELECT ${TICKET_COLS} FROM tickets WHERE order_id = $1 ORDER BY created_at, id`,
     [orderId],
   );
+  return rows;
+}
+
+/** Holder visibility follows the authenticated user's current email, independent of who bought the ticket. */
+export async function listHolderTickets(
+  db: Db,
+  userId: string,
+  limit: number,
+  after: CursorPosition | undefined,
+): Promise<TicketListRow[]> {
+  const select = `SELECT ${TICKET_COLS}, created_at::text AS t FROM tickets
+                   WHERE lower(holder_email) = (SELECT lower(email) FROM users WHERE id = $1)`;
+  const order = 'ORDER BY created_at, id LIMIT $2';
+  const { rows } = after
+    ? await db.query<TicketListRow>(`${select} AND (created_at, id) > ($3::timestamptz, $4::uuid) ${order}`, [
+        userId,
+        limit,
+        after.t,
+        after.id,
+      ])
+    : await db.query<TicketListRow>(`${select} ${order}`, [userId, limit]);
   return rows;
 }

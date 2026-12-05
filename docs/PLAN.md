@@ -89,7 +89,7 @@ multi-type orders in opposite line orders don't deadlock (zero retries).
   (rule 9): a team-restricted staff member buys and reads their own order on any published event.
 - [CR-1.28b] `emit(client, orgId, eventId, 'order.paid', ...)` for free orders passes the order's event id.
 
-### 6. `payments` — pay, ledger write, tickets, `/me/tickets`
+### 6. `payments` — pay, ledger write, tickets, `/me/tickets` ✅ done
 Tables: `ledger_entries` (`tickets` already exists, D-067).
 Tests: pay 4242 → 200 paid, `card_last4`, one ticket per unit, codes 43-char base64url and unique, ledger payment =
 total, `order.paid` emitted · 4000…0002 → 402, still pending · other card / number type / missing → 400
@@ -97,9 +97,11 @@ total, `order.paid` emitted · 4000…0002 → 402, still pending · other card 
 order → 403, stranger 404 · card number absent from logs and DB · `/me/tickets` by holder email (case-insensitive) ·
 **concurrency**: 20 parallel pays → one 200, one ledger entry, N tickets.
 - **Post-lock expiry (D-070):** pay locks L2 → L3 all the order's types → L4 via `lockOrderForStateChange`
-  (src/modules/orders/service.ts) and decides "overdue" only from that helper's post-lock clock read. Test: hold the
+  (src/modules/orders/service.ts) and checks expiry before deciding whether to decline. An approval checks expiry
+  again atomically with the paid update, using the same timestamp as `paid_at`. Test: hold the
   order row `FOR UPDATE` in a test transaction while the buyer's pay waits on it, let `expires_at` pass, release →
   `409 invalid_order_state`, order still `pending`, no tickets, no ledger entry, `sold_count`/`held_count` unchanged.
+  A second test expires the hold between the locked read and the update and verifies the same outcome and no outbox event.
 - [CR-1.28b] `order.paid` emitted with the order's event id (a lead of that event's team receives it, others don't).
 - [CR-1.30] `/me/tickets` and the buyer's own order are unaffected by the buyer's team memberships.
 
@@ -243,7 +245,7 @@ Addenda will arrive mid-event (SPEC:17): handle each with `/change-request`.
 | CR-1.17 | Change `team_id`: owner, or lead of current **and** new team; leads never to null; others 403 | 3 | ✅ |
 | CR-1.18 | Rules 2–4, 6–8 on event routes and the org event list (404, filtered) | 3 | ✅ |
 | CR-1.19 | Staff who leave their last team see every event again | 2b + 3 | ✅ |
-| CR-1.20 | Rule 8 on orders (detail, pay/cancel 404, org orders list) | 5 orders | ✅ (pay: slice 6) |
+| CR-1.20 | Rule 8 on orders (detail, pay/cancel 404, org orders list) | 5 orders, 6 payments | ✅ |
 | CR-1.21 | Rule 8 on check-in, attendees, CSV export | 10 check-in | ⬜ |
 | CR-1.22 | Rule 8 on CSV import | 11 csv-import | ⬜ |
 | CR-1.23 | Rule 8 on covers | 12 covers | ⬜ |
@@ -252,9 +254,9 @@ Addenda will arrive mid-event (SPEC:17): handle each with `/change-request`.
 | CR-1.26 | Leads read the ledger: only led events' entries; `summary` over the same | 7 refunds | ⬜ |
 | CR-1.27 | Leads create/list/delete their own webhooks; owners see all; others 403 | 4 webhooks | ✅ |
 | CR-1.28a | Lead webhook receives only events the lead leads at fire time (`emit` filter) | 4 webhooks | ✅ |
-| CR-1.28b | Every emitting action passes its event id to `emit` | 5, 6, 7, 8, 9, 10 | ⬜ |
+| CR-1.28b | Every emitting action passes its event id to `emit` | 5 ✅, 6 ✅, 7, 8, 9, 10 | ⬜ |
 | CR-1.29 | Lead removed from team keeps webhooks, which receive nothing until they lead again | 4 webhooks | ✅ |
-| CR-1.30 | Public routes and buyers' own orders/tickets unaffected (rule 9) | 3 ✅; 5, 6, 8 | ⬜ |
+| CR-1.30 | Public routes and buyers' own orders/tickets unaffected (rule 9) | 3 ✅, 5 ✅, 6 ✅, 8 | ⬜ |
 | CR-1.32 | Body references checked (404 → 403) before unrelated field 400s | 2b, 3 | ✅ |
 | CR-1.33 | Team moves vs event writes: move first → write 404; write first → move waits | 2b, 3 | ✅ |
 | CR-1.31 | Data from before CR-1 (no team, org-wide webhooks) reads, lists, updates, receives | 3, 4 | ✅ |
@@ -291,7 +293,7 @@ manager scope, `emit` filter) → `test/teams.test.ts`; `EVENT_KEYS` in `test/ev
 - [x] CR-1.17 change rules — 3 — test/teams.test.ts:"owner moves an event to any team or to no team", "a lead of both the current and the new team may move it; never to or from no team", "anyone else who can see the event → 403; sending the current team_id is no change"
 - [x] CR-1.18 visibility — 3 — test/teams.test.ts:"a member of Toronto > Music sees no-team and Music events only; the rest are 404 on every event route", "a member of Toronto covers the whole subtree; access never flows up or sideways", "staff in no team see every event; owners see everything whatever their teams", "a staff member's write waiting on the event lock re-checks their teams: added to a team meanwhile → 404"
 - [x] CR-1.19 last team → full access — 3 — test/teams.test.ts:"a staff member removed from their last team sees every event again (rule 3)"
-- [x] CR-1.20 orders rule 8 — slice 5 — test/orders.test.ts:"[CR-1.20] staff who do not cover the event get 404 on GET and cancel; staff who cover it get 200 and 403", "[CR-1.20] the org orders list of a Music member only has no-team and Music events" (pay → 404 to add in slice 6)
+- [x] CR-1.20 orders rule 8 — slices 5 and 6 — test/orders.test.ts covers detail, cancel and org list. test/payments.test.ts covers 404 and 403 for pay by non-buyers.
 - [ ] CR-1.21 check-in/attendees/CSV rule 8 — slice 10 — test/check-in.test.ts (to write)
 - [ ] CR-1.22 CSV import rule 8 — slice 11 — test/csv-import.test.ts (to write)
 - [ ] CR-1.23 covers rule 8 — slice 12 — test/covers.test.ts (to write)
@@ -300,9 +302,11 @@ manager scope, `emit` filter) → `test/teams.test.ts`; `EVENT_KEYS` in `test/ev
 - [ ] CR-1.26 lead ledger — slice 7 — test/refunds.test.ts (to write)
 - [x] CR-1.27 lead webhook management — 4 — test/teams.test.ts:"a lead creates, lists and deletes only their own webhooks; owners see all; others 403"
 - [x] CR-1.28a lead webhook fan-out — 4 — test/teams.test.ts:"a lead's webhook receives only events they lead at fire time; owner webhooks receive everything"
-- [ ] CR-1.28b emitters pass event id — slices 5–10 — slice 5 done: test/orders.test.ts:"[CR-1.28b] a free order on a Music event reaches the owner's and the Music lead's webhooks, not the Sports lead's"; 6–10 to write
+- [x] CR-1.28b orders and payments pass event id — slices 5 and 6 — test/orders.test.ts and test/payments.test.ts verify event-specific fan-out on free orders and paid orders.
+- [ ] CR-1.28b remaining emitters pass event id — slices 7–10.
 - [x] CR-1.29 removed lead keeps webhooks — 4 — test/teams.test.ts:"a lead removed from their team keeps the webhook, which receives nothing until they lead again"
-- [ ] CR-1.30 rule 9 (public, buyers' own) — slices 5, 6, 8 — slice 5 done: test/orders.test.ts:"[CR-1.30] a Music member buys on a Sports event and reads their own order with codes"; 6 (`/me/tickets`), 8 to write
+- [x] CR-1.30 buyer and holder access — slices 5 and 6 — test/orders.test.ts and test/payments.test.ts verify buyers can order, pay, and view their own orders and tickets across teams.
+- [ ] CR-1.30 rule 9 on the waitlist — slice 8.
 - [x] CR-1.31 old data — 3, 4 — test/teams.test.ts:"events and webhooks inserted without the new columns still read, list, update and receive"
 - [x] CR-1.32 reference 404/403 before unrelated 400s (D-062, review fix) — 2b, 3 — test/teams.test.ts:"precedence: references are checked before unrelated field validation (D-062)" (7 tests)
 - [x] CR-1.33 team moves ordered with hierarchy-dependent event writes, L2c (D-064, review fix) — 2b, 3 — test/teams.test.ts:"move takes effect first: the overlapping write gets 404 and the event is unchanged", "write takes effect first: the move waits for it, then follows; another org stays responsive"

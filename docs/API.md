@@ -13,7 +13,7 @@ If code and this file disagree, the code is wrong unless SPEC.md says otherwise.
 | Money | integer cents | SPEC:36 |
 | Timestamps | UTC ISO 8601 with `Z`, e.g. `2027-03-14T14:00:00.000Z` | SPEC:36 |
 | IDs | random UUIDv4 strings, opaque. An ID that is not a well-formed UUID is treated as "does not exist" → 404 (D-008) | SPEC:37 |
-| Unknown body fields | **rejected**: 400 `validation_error` naming the field, on every JSON body, nested objects included (D-050) | SPEC:350 |
+| Unknown body fields | **rejected** on every JSON body, nested objects included. The 400 `validation_error` names the field except on pay, which names only the accepted field (D-050). | SPEC:350 |
 | Unknown query params | ignored | D-050 |
 | Body on a route that takes none | ignored (logout, publish, cancel, pay is not one of these) | D-050 |
 | JSON body limit | 100 KB → 413 `payload_too_large` (D-011) | SPEC:65 |
@@ -532,16 +532,25 @@ key produce exactly one order: the advisory lock serialises them, so the second 
 Without the lock it could hit `sold_out` because the first took the stock.
 
 ### `POST /api/orders/{orderId}/pay` — order's buyer
-Body `card_number` (string).
-1. `401`
-2. `404` — unknown order, or caller is neither buyer nor owner/staff of the event's org
+Body `{"card_number": "4242424242424242"}`. The API stores and returns only the last four digits on successful
+payment. It never stores or logs the full card number.
+
+1. `401 unauthenticated`
+2. `404 not_found` — unknown order, or caller is neither buyer nor owner/staff who can see the order's event (CR-1)
 3. `403 forbidden` — caller is owner/staff of the org but not the buyer
 4. `400 invalid_card` — anything other than `"4242424242424242"` or `"4000000000000002"` (missing, non-string included)
-5. `409 invalid_order_state` — not `pending`, or `now ≥ expires_at` (even if still shown `pending`)
+   · `400 validation_error` for unknown fields when the card is valid, or for malformed JSON or an unsupported content
+   type. For unknown fields the message names only the accepted field (D-050).
+5. `409 invalid_order_state` — not `pending`, or the hold is overdue. The database clock is checked after
+   locking the order (D-070). The approved payment update checks expiry again using the timestamp it writes to
+   `paid_at`. Either check can reject a hold whose order still shows `pending`.
 6. `402 payment_declined` — card `4000000000000002`; order stays `pending`, nothing written
-- Success `200 {"order": {order}, "tickets": [...]}`: status `paid`, `paid_at` set, `card_last4: "4242"`, one ticket per
-  unit (`holder_email`/`holder_name` = buyer's), one `payment` ledger entry for `total_cents`, `order.paid` fires.
-  Concurrent pays: exactly one succeeds, the others get `409 invalid_order_state`.
+
+Success `200 {"order": {order}, "tickets": [...]}` sets `status: "paid"`, `paid_at` and `card_last4: "4242"`.
+In the same transaction, held inventory becomes sold inventory, one ticket with a code is issued per unit
+using the buyer's email and name, one `payment` ledger entry records `total_cents`, and `order.paid` is
+recorded for the order's event when there are subscribers. For concurrent payments using the approval card on a
+payable order, one succeeds and the others get `409 invalid_order_state`.
 
 ### `POST /api/orders/{orderId}/cancel` — order's buyer
 - `200 {"order": {order}}` status `cancelled`; inventory released immediately (waitlist first)
@@ -556,8 +565,11 @@ and cancel: such staff are "anyone else" (404), not org staff (403) (D-066).
 `200` paginated list of the caller's orders (`{order}` objects), all statuses.
 
 ### `GET /api/me/tickets` — auth
-`200` paginated list of tickets whose `holder_email` equals the caller's email (case-insensitive), all statuses,
-with `code`.
+`200 {"items": [{ticket}, ...], "next_cursor": "<string>" | null}`. Each item is a ticket object with `code`.
+Matches the caller's email to `holder_email` case-insensitively. Includes all ticket statuses and is unaffected
+by team memberships (CR-1 rule 9). Uses the standard `limit` and `cursor` query parameters and
+`created_at ASC, id ASC` order. An empty result has `items: []` and `next_cursor: null`.
+Errors are `401 unauthenticated` and `400 validation_error` for invalid pagination.
 
 ### `GET /api/orgs/{orgId}/orders` — owner, staff
 `200` paginated list of `{order}` for all of the org's events, all statuses. · `401` · `404`

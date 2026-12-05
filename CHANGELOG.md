@@ -5,6 +5,16 @@ Change requests are numbered as in `docs/CHANGE-REQUESTS.md`.
 
 ## [Unreleased]
 
+### Added
+- Buyers can pay held orders with the supported mock cards. Successful payments convert the hold to sold inventory,
+  issue tickets, record one ledger entry, and enqueue `order.paid` in a single transaction. Orders store only the last
+  four digits. `GET /api/me/tickets` lists tickets held by the caller, with codes.
+- Additive migration `012_ledger_entries.sql` creates the append-only ledger and enforces one payment per order.
+
+### Fixed
+- Payment rejects a hold that expires between the locked-state check and the paid update. The update uses one
+  database timestamp for the expiry predicate and `paid_at`.
+
 ### Added: CR-1 Teams (Addendum A)
 - Nested teams per org (up to 5 levels): `POST/GET /api/orgs/{orgId}/teams`, `PATCH/DELETE
   /api/orgs/{orgId}/teams/{teamId}`, `GET/POST /api/orgs/{orgId}/teams/{teamId}/members`, `DELETE

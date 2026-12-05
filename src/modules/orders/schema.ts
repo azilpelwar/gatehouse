@@ -35,6 +35,13 @@ export const createOrderBody = z.strictObject({
 });
 export type CreateOrderBody = z.infer<typeof createOrderBody>;
 
+export const payOrderBody = z.strictObject({
+  card_number: z
+    .enum(['4242424242424242', '4000000000000002'])
+    .transform((card) => (card === '4242424242424242' ? 'approved' : 'declined')),
+});
+export type PaymentOutcome = z.infer<typeof payOrderBody>['card_number'];
+
 /** SPEC:217: 1 to 255 printable ASCII characters (0x20–0x7E). Same rule as the idempotency_keys.key CHECK. */
 export const IDEMPOTENCY_KEY_RE = /^[\x20-\x7E]{1,255}$/;
 

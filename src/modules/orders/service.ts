@@ -9,7 +9,7 @@ import { findRole } from '../orgs/repo.js';
 import { canSee, loadAccess } from '../teams/access.js';
 import { emit } from '../webhooks/service.js';
 import * as repo from './repo.js';
-import type { CreateOrderBody } from './schema.js';
+import type { CreateOrderBody, PaymentOutcome } from './schema.js';
 
 export { toOrder, toTicket } from './repo.js';
 
@@ -19,6 +19,20 @@ const SCOPE = 'create_order';
 const orderNotFound = () => errors.notFound('Order not found');
 const invalidState = () =>
   errors.conflict('invalid_order_state', 'Only a pending order that has not expired can be changed');
+
+async function issueTickets(client: Db, order: repo.OrderRow, items: repo.ItemRow[]): Promise<repo.Ticket[]> {
+  const buyer = await repo.findBuyer(client, order.user_id);
+  if (!buyer) throw errors.unauthenticated();
+  const tickets = items.flatMap((i) =>
+    Array.from({ length: i.quantity }, () => ({
+      ticket_type_id: i.ticket_type_id,
+      price_cents: Number(i.unit_price_cents),
+      code: randomBytes(32).toString('base64url'),
+    })),
+  );
+  await repo.insertTickets(client, order.id, order.event_id, buyer, tickets);
+  return (await repo.listOrderTickets(client, order.id)).map((t) => repo.toTicket(t, true));
+}
 
 // ---- Inventory ----
 
@@ -285,17 +299,7 @@ export function createOrder(input: CreateOrderInput): Promise<StoredResponse> {
     let tickets: repo.Ticket[] = [];
     if (paid) {
       await repo.addSold(client, items);
-      const buyer = await repo.findBuyer(client, userId);
-      if (!buyer) throw errors.unauthenticated();
-      const newTickets = items.flatMap((i) =>
-        Array.from({ length: i.quantity }, () => ({
-          ticket_type_id: i.ticket_type_id,
-          price_cents: i.unit_price_cents,
-          code: randomBytes(32).toString('base64url'),
-        })),
-      );
-      await repo.insertTickets(client, orderRow.id, eventId, buyer, newTickets);
-      tickets = (await repo.listOrderTickets(client, orderRow.id)).map((t) => repo.toTicket(t, true));
+      tickets = await issueTickets(client, orderRow, itemRows);
       // D-029: a free order is paid, so order.paid fires (outbox, last statements; CR-1.28b: the order's event).
       await emit(client, event.org_id, eventId, 'order.paid', { order });
     } else {
@@ -318,12 +322,12 @@ export function createOrder(input: CreateOrderInput): Promise<StoredResponse> {
   });
 }
 
-// ---- Cancel and expiry ----
+// ---- Payment, cancellation and expiry ----
 
 /**
  * L4 on one order, then its deadline compared with the database clock read AFTER the lock (D-051). The caller already
  * holds L2 and L3 (every type of the order), so this is the last lock: a request that queued behind another
- * transaction past `expires_at` sees `overdue: true`. Pay (slice 6) must use this too.
+ * transaction past `expires_at` sees `overdue: true`.
  */
 export async function lockOrderForStateChange(
   client: pg.PoolClient,
@@ -333,6 +337,31 @@ export async function lockOrderForStateChange(
   if (!locked) return undefined;
   const overdue = await repo.overdueAfterLocks(client, [orderId]);
   return { ...locked, overdue: overdue.has(orderId) };
+}
+
+/** Pay an order returned by requireBuyer. Only the validated mock outcome reaches this transaction. */
+export async function payOrder(
+  found: repo.OrderWithTeamRow,
+  outcome: PaymentOutcome,
+): Promise<{ order: repo.Order; tickets: repo.Ticket[] }> {
+  const items = await repo.listItems(pool, [found.id]);
+  return withTransaction(async (client) => {
+    await repo.lockEventShare(client, found.event_id);
+    await repo.lockTicketTypes(client, sortedIds(items.map((i) => i.ticket_type_id)));
+    const locked = await lockOrderForStateChange(client, found.id);
+    if (!locked || locked.status !== 'pending' || locked.overdue) throw invalidState();
+    if (outcome === 'declined') throw new AppError(402, 'payment_declined', 'Payment declined');
+
+    // The locked read gives expiry precedence over decline. An approval must still be payable at the UPDATE.
+    const row = await repo.markOrderPaid(client, found.id, found.user_id);
+    if (!row) throw invalidState();
+    await repo.sellHeld(client, items);
+    const order = repo.toOrder(row, items);
+    const tickets = await issueTickets(client, row, items);
+    await repo.insertPayment(client, row);
+    await emit(client, row.org_id, row.event_id, 'order.paid', { order });
+    return { order, tickets };
+  });
 }
 
 /**
@@ -381,7 +410,11 @@ export async function getOrder(
 ): Promise<{ order: repo.Order; tickets: repo.Ticket[] }> {
   const row = await repo.findOrderWithTeam(pool, orderId);
   const viewer = await resolveOrderAccess(pool, callerId, row);
-  const [items, tickets] = await Promise.all([repo.listItems(pool, [orderId]), repo.listOrderTickets(pool, orderId)]);
+  // A payment may commit after the order read. Keep tickets consistent with a pending snapshot.
+  const [items, tickets] = await Promise.all([
+    repo.listItems(pool, [orderId]),
+    row!.status === 'pending' ? [] : repo.listOrderTickets(pool, orderId),
+  ]);
   return {
     order: repo.toOrder(row!, items),
     tickets: tickets.map((t) => repo.toTicket(t, viewer === 'buyer')),
@@ -407,6 +440,11 @@ async function withItems(rows: repo.OrderListRow[]): Promise<OrderPage> {
 /** `limit + 1` rows for toPage. */
 export async function listMyOrders(userId: string, limit: number, after: CursorPosition | undefined) {
   return withItems(await repo.listUserOrders(pool, userId, limit + 1, after));
+}
+
+/** `limit + 1` rows for toPage. */
+export function listMyTickets(userId: string, limit: number, after: CursorPosition | undefined) {
+  return repo.listHolderTickets(pool, userId, limit + 1, after);
 }
 
 /** `limit + 1` rows for toPage. `teams` from eventTeamFilter (CR-1 rule 8). */

@@ -394,6 +394,8 @@ mentions CLAUDE.md as an allowed harness file), webhook features (lines 45–46,
   that takes none (logout, publish, event cancel, order cancel) is ignored.
 - Trade-off: deviates from the AGENTS.md "Unknown fields are stripped" non-negotiable. It is stricter, not weaker, so
   the security intent holds. **Flagged for the human to confirm.**
+- Payment uses a fixed unknown-field message that names only `card_number`, so caller-controlled keys cannot be
+  echoed as card numbers. An invalid or missing card still takes precedence over unknown fields (D-035).
 
 ## D-051 One clock: the database
 - Expiry and sales-window comparisons use Postgres time. After acquiring locks, checks use `clock_timestamp()` rather

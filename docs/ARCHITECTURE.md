@@ -166,7 +166,7 @@ erDiagram
     }
     ledger_entries {
         uuid id PK
-        uuid org_id FK "INDEX (org_id, created_at, id)"
+        uuid org_id "INDEX (org_id, created_at, id)"
         uuid order_id FK
         uuid refund_id FK "nullable; UNIQUE; NOT NULL when type = refund"
         text type "CHECK in (payment, refund)"
@@ -233,14 +233,14 @@ erDiagram
 | Invariant | Enforced by |
 |---|---|
 | No oversell | `CHECK (sold_count + held_count <= quantity)` on `ticket_types`, plus counter changes under `SELECT ... FOR UPDATE` |
-| Pay once | `UPDATE orders SET status='paid' WHERE id=$1 AND status='pending' AND expires_at > now()`; `UNIQUE (order_id) WHERE type='payment'` on ledger |
+| Pay once | Lock event → ticket types → order, then check status and expiry before deciding whether to decline. The buyer-scoped update requires `status='pending'` and `expires_at > paid_at` using one database clock reading for the predicate and the new `paid_at`. A partial unique index allows one payment per order. |
 | Refund a ticket once | `refund_tickets.ticket_id` primary key; ticket `UPDATE ... WHERE status <> 'void'` |
 | Check in once | `UPDATE tickets SET status='checked_in' WHERE code=$1 AND status='valid' RETURNING *` |
 | One order per idempotency key | PK `(user_id, scope, key)` inserted in the order's transaction |
 | One delivery per event per webhook | `UNIQUE (webhook_id, event_id)` on `webhook_deliveries` |
 | At least one owner | org row locked `FOR UPDATE` by every membership change; owner count checked in the same transaction |
 | One refund ledger entry per refund, 0 allowed | `refund_id UNIQUE`; `amount_cents >= 0`; payments `> 0` (free orders write no payment entry) |
-| Ledger is append-only | the app role has no `UPDATE`/`DELETE` on `ledger_entries` (trigger raises on both) |
+| Ledger is append-only | a trigger rejects `UPDATE` and `DELETE` on `ledger_entries` |
 | Email / slug unique | unique indexes → 409 `email_taken` / `slug_taken` |
 
 ## Lock order and how operations interact
