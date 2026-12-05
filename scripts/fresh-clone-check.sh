@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # Clone the committed repo into a temp dir and start it with ONLY `docker compose up`.
-# Passes if /health answers within the timeout (and, if web/ exists, the UI and its /api proxy on WEB_PORT). Uncommitted changes are NOT included — commit first.
+# Passes if /api/health answers within TIMEOUT seconds (wall clock, build included) of `docker compose up` (and, if web/ exists, the UI and its /api proxy on WEB_PORT). Uncommitted changes are NOT included — commit first.
 set -euo pipefail
 
-PORT="${PORT:-3000}"
+PORT="${PORT:-8080}"
 WEB_PORT="${WEB_PORT:-8080}"
-TIMEOUT="${TIMEOUT:-180}"
+TIMEOUT="${TIMEOUT:-60}"
 src="$(git rev-parse --show-toplevel)"
 tmp="$(mktemp -d)"
 project="freshclone$$"
@@ -22,28 +22,45 @@ trap cleanup EXIT
 
 git clone -q "$src" "$tmp/repo"
 cd "$tmp/repo"
-echo "▶ docker compose up (fresh clone at $(git rev-parse --short HEAD))"
-docker compose -p "$project" up -d --build
 
-for i in $(seq 1 "$TIMEOUT"); do
-  if curl -fsS "http://localhost:$PORT/health" >/dev/null 2>&1; then
-    echo "✅ API healthy after ${i}s: $(curl -fsS "http://localhost:$PORT/health")"
-    if [ -f web/package.json ]; then
-      for j in $(seq 1 60); do
-        if curl -fsS "http://localhost:$WEB_PORT/" >/dev/null 2>&1 && curl -fsS "http://localhost:$WEB_PORT/api/health" >/dev/null 2>&1; then
-          echo "✅ UI serves on :$WEB_PORT and proxies /api"; exit 0
-        fi
-        sleep 1
-      done
-      echo "❌ UI not reachable on :$WEB_PORT (or /api proxy broken). Last logs:"
-      docker compose -p "$project" logs --tail 60 web
-      exit 1
-    fi
-    exit 0
-  fi
+# SPEC: healthy "within 60 seconds of docker compose up". The deadline is wall-clock time from just before
+# `docker compose up --build`, so the image build and container start count. Images that compose pulls by name
+# (e.g. postgres) are pulled before the clock starts; the Dockerfile's base image pull is counted.
+# EXCLUDE_BUILD=1 starts the clock after the build instead (diagnostics only, not the release gate).
+docker compose -p "$project" pull --quiet --ignore-buildable >/dev/null 2>&1 || true
+
+now() { date +%s; }
+echo "▶ docker compose up --build (fresh clone at $(git rev-parse --short HEAD)), deadline ${TIMEOUT}s"
+t0=$(now)
+docker compose -p "$project" build --quiet
+t_build=$(( $(now) - t0 ))
+[ "${EXCLUDE_BUILD:-0}" = "1" ] && t0=$(now)
+docker compose -p "$project" up -d
+echo "  build ${t_build}s"
+
+healthy=0
+while [ $(( $(now) - t0 )) -lt "$TIMEOUT" ]; do
+  if curl -fsS --max-time 2 "http://localhost:$PORT/api/health" >/dev/null 2>&1; then healthy=1; break; fi
   sleep 1
 done
+elapsed=$(( $(now) - t0 ))
 
-echo "❌ not healthy after ${TIMEOUT}s. Last logs:"
-docker compose -p "$project" logs --tail 60
-exit 1
+if [ "$healthy" != "1" ] || [ "$elapsed" -gt "$TIMEOUT" ]; then
+  echo "❌ not healthy within ${TIMEOUT}s of docker compose up (elapsed ${elapsed}s, build ${t_build}s). Last logs:"
+  docker compose -p "$project" logs --tail 60
+  exit 1
+fi
+echo "✅ API healthy ${elapsed}s after docker compose up (build ${t_build}s, start→healthy $(( elapsed - t_build ))s): $(curl -fsS --max-time 2 "http://localhost:$PORT/api/health")"
+
+if [ -f web/package.json ]; then
+  for j in $(seq 1 60); do
+    if curl -fsS --max-time 2 "http://localhost:$WEB_PORT/" >/dev/null 2>&1 && curl -fsS --max-time 2 "http://localhost:$WEB_PORT/api/health" >/dev/null 2>&1; then
+      echo "✅ UI serves on :$WEB_PORT and proxies /api"; exit 0
+    fi
+    sleep 1
+  done
+  echo "❌ UI not reachable on :$WEB_PORT (or /api proxy broken). Last logs:"
+  docker compose -p "$project" logs --tail 60 web
+  exit 1
+fi
+exit 0

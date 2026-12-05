@@ -1,9 +1,9 @@
 // k6 load-test template. /load-test adapts the TODO parts to the actual API.
-// Run: make load   (app must be running; BASE_URL defaults to host.docker.internal:3000)
+// Run: make load   (app must be running; BASE_URL defaults to host.docker.internal:8080)
 import http from 'k6/http';
 import { check, sleep } from 'k6';
 
-const BASE = __ENV.BASE_URL || 'http://localhost:3000';
+const BASE = __ENV.BASE_URL || 'http://localhost:8080';
 const JSON_HEADERS = { 'Content-Type': 'application/json' };
 
 export const options = {

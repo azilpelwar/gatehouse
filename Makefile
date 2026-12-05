@@ -1,7 +1,7 @@
 # Harness Makefile — targets assume the app was created with /scaffold.
 .PHONY: up down logs db test lint typecheck check e2e redteam load fresh-clone sanitize
 
-BASE_URL ?= http://host.docker.internal:3000
+BASE_URL ?= http://host.docker.internal:8080
 
 up:            ## start app + db (what a fresh clone runs)
 	docker compose up --build

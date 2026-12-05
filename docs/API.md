@@ -1,0 +1,537 @@
+# Gatehouse API
+
+Contract derived from `SPEC.md`. Where SPEC.md is silent, the choice is logged in `docs/DECISIONS.md` (D-nnn).
+If code and this file disagree, the code is wrong unless SPEC.md says otherwise.
+
+## Conventions
+
+| Topic | Rule | Source |
+|---|---|---|
+| Base URL | `http://localhost:8080`, every route under `/api` | SPEC:32 |
+| Format | JSON in and out (`application/json`), except CSV export, cover upload/download and CSV import | SPEC:35 |
+| Auth | `Authorization: Bearer <token>`; token valid 24 h; rejected after logout | SPEC:38, 146 |
+| Money | integer cents | SPEC:36 |
+| Timestamps | UTC ISO 8601 with `Z`, e.g. `2027-03-14T14:00:00.000Z` | SPEC:36 |
+| IDs | random UUIDv4 strings, opaque. An ID that is not a well-formed UUID is treated as "does not exist" → 404 (D-008) | SPEC:37 |
+| Unknown body fields | **rejected**: 400 `validation_error` naming the field, on every JSON body, nested objects included (D-050) | SPEC:350 |
+| Unknown query params | ignored | D-050 |
+| Body on a route that takes none | ignored (logout, publish, cancel, pay is not one of these) | D-050 |
+| JSON body limit | 100 KB → 413 `payload_too_large` (D-011) | SPEC:65 |
+
+### Error shape
+
+Every non-2xx response, from every source (our handlers, zod, body parser, body limit, multipart limits, JWT
+plugin, rate limiter, not-found handler, and 500s), has **exactly** this body, with no other keys (D-002):
+
+```json
+{"error": {"code": "sold_out", "message": "Human-readable detail"}}
+```
+
+Validation messages name the field in the text (e.g. `"items.0.quantity: must be at least 1"`). Error responses are
+always `application/json`, also on CSV and image routes.
+
+| Status | Codes |
+|---|---|
+| 400 | `validation_error`, `invalid_local_time`, `invalid_card`, `max_per_order_exceeded`, `unsupported_media_type` |
+| 401 | `unauthenticated` |
+| 402 | `payment_declined` |
+| 403 | `forbidden` |
+| 404 | `not_found` |
+| 409 | `email_taken`, `slug_taken`, `already_member`, `last_owner`, `no_ticket_types`, `event_cancelled`, `quantity_below_sold`, `sold_out`, `sales_closed`, `idempotency_conflict`, `invalid_order_state`, `already_refunded`, `ticket_checked_in`, `not_sold_out`, `already_on_waitlist`, `already_checked_in`, `ticket_void` |
+| 413 | `payload_too_large` |
+| 429 | `rate_limited` |
+| 500 | `internal_error` (generic message, never details) (D-002) |
+
+Any 400 without a more specific code is `validation_error`. Malformed JSON, wrong `Content-Type` on a JSON route,
+wrong types and missing fields are all `400 validation_error` (never 415, never 500) (D-010).
+
+**Precedence** (SPEC:69): when several problems apply, return the first of **401 → 404 → 403 → 400 → 409**.
+So auth, then resource existence/visibility, then role, then body validation, then state. Body validation runs
+*after* the access checks (D-009). Among 409s, the order listed per endpoint below applies.
+
+**Visibility** (SPEC:62, 67, 119): a non-member gets 404 for everything inside an org; cross-tenant is always 404.
+A member lacking the role gets 403 `forbidden`.
+
+### Pagination (SPEC:86)
+
+Every list: `?limit=` (default 50, max 100; above 100 is clamped to 100; below 1 or not an integer → 400) and
+`?cursor=` (opaque, server-signed; anything the server didn't issue for this list → 400).
+Response: `{"items": [...], "next_cursor": "<string>" | null}`. Items are ordered **oldest first**
+(`created_at ASC, id ASC`). `next_cursor` is null on the last page.
+
+### Shared objects
+
+```jsonc
+// user — never includes password hash or token
+{"id": "uuid", "email": "Alice@example.com", "name": "Alice", "created_at": "2026-12-05T15:00:00.000Z"}
+
+// org
+{"id": "uuid", "name": "Acme Events", "slug": "acme-events", "created_at": "..."}
+
+// member
+{"user": {user}, "role": "owner" | "staff"}
+
+// event
+{
+  "id": "uuid", "org_id": "uuid",
+  "title": "Spring Gala", "description": "…",
+  "timezone": "America/Toronto",
+  "starts_at_local": "2027-03-14T10:00", "ends_at_local": "2027-03-14T12:00",
+  "starts_at": "2027-03-14T14:00:00.000Z", "ends_at": "2027-03-14T16:00:00.000Z",
+  "status": "draft" | "published" | "cancelled",
+  "cover_url": "/api/events/<id>/cover" | null,
+  "created_at": "...", "updated_at": "..."
+}
+
+// ticket_type
+{
+  "id": "uuid", "event_id": "uuid", "name": "General",
+  "price_cents": 2500, "quantity": 100, "max_per_order": 10,
+  "sales_start": "2027-01-01T00:00:00.000Z" | null, "sales_end": null,
+  "remaining": 97,            // quantity − (sold, non-void tickets incl. comps) − (units in pending orders)
+  "created_at": "..."
+}
+
+// order
+{
+  "id": "uuid", "user_id": "uuid", "event_id": "uuid",
+  "items": [{"ticket_type_id": "uuid", "quantity": 2, "unit_price_cents": 2500}],
+  "total_cents": 5000,
+  "status": "pending" | "paid" | "cancelled" | "expired" | "partially_refunded" | "refunded",
+  "expires_at": "..." | null,   // null for orders created directly as paid (total 0) (D-027)
+  "card_last4": "4242" | null,
+  "created_at": "...", "paid_at": "..." | null
+}
+
+// ticket
+{
+  "id": "uuid", "order_id": "uuid" | null,   // null for CSV-imported complimentary tickets
+  "event_id": "uuid", "ticket_type_id": "uuid",
+  "holder_email": "alice@example.com", "holder_name": "Alice",
+  "code": "base64url, 43 chars",  // ONLY in buyer/holder views (D-030)
+  "status": "valid" | "void" | "checked_in",
+  "checked_in_at": "..." | null,
+  "created_at": "..."
+}
+
+// refund
+{"id": "uuid", "order_id": "uuid", "ticket_ids": ["uuid"], "amount_cents": 2500, "created_at": "..."}
+
+// ledger entry — payment amounts are > 0; refund amounts are >= 0 (a refund of free tickets is a 0-cent entry, D-048)
+{"id": "uuid", "org_id": "uuid", "order_id": "uuid", "type": "payment" | "refund", "amount_cents": 5000, "created_at": "..."}
+
+// webhook — secret never included
+{"id": "uuid", "org_id": "uuid", "url": "https://hooks.example.com/x", "events": ["order.paid"], "created_at": "..."}
+
+// webhook delivery attempt
+{"id": "uuid", "webhook_id": "uuid", "event_id": "uuid", "event_type": "order.paid",
+ "attempt": 1, "status_code": 200 | null, "created_at": "..."}
+```
+
+---
+
+## Health
+
+### `GET /api/health` — no auth
+`200 {"status":"ok"}` once migrations have run and the DB answers. Must be up within 60 s of `docker compose up` (SPEC:33).
+
+---
+
+## Auth and users (SPEC:125–151)
+
+### `POST /api/auth/register` — no auth
+| Field | Type | Rules |
+|---|---|---|
+| `email` | string | valid email, ≤ 254 chars; unique case-insensitively |
+| `password` | string | 10–1,024 characters (inclusive) |
+| `name` | string | 1–200 chars after trim |
+
+- `201 {"user": {user}, "token": "<jwt>"}`
+- `400 validation_error` · `409 email_taken` (any casing of an existing email)
+
+### `POST /api/auth/login` — no auth
+Body `email`, `password` (strings, required).
+- `200 {"user": {user}, "token": "<jwt>"}`
+- `400 validation_error` (missing/wrong type)
+- `401 unauthenticated` — same message (`"Invalid email or password"`) for unknown email and wrong password
+- `429 rate_limited` — once **10** failed logins for that email (case-insensitive) occurred in the last 60 s, every
+  further attempt for that email returns 429, even with the right password, until the oldest of those failures is
+  60 s old. 429 responses are not themselves counted as failures (D-015).
+- Concurrency: attempts for the same email are serialised (per-email transaction advisory lock held across the
+  count, the password check and the failure insert). So with N parallel wrong-password attempts on a fresh email,
+  exactly `min(N, 10)` get 401 and the rest get 429. A right-password attempt racing them gets 200 only if fewer
+  than 10 failures were recorded before it in that serial order (D-015). Different emails never wait on each other.
+
+### `POST /api/auth/logout` — auth
+`204`, no body. That token is rejected with 401 from now on. Other tokens of the same user stay valid (D-014).
+- `401 unauthenticated`
+
+### `GET /api/me` — auth
+`200 {"user": {user}}` · `401 unauthenticated`
+
+---
+
+## Orgs and members (SPEC:133–151)
+
+### `POST /api/orgs` — auth
+| Field | Type | Rules |
+|---|---|---|
+| `name` | string | 1–200 chars after trim |
+| `slug` | string | `^[a-z0-9-]{3,40}$` (uppercase rejected, not lowercased — D-018); unique |
+
+- `201 {"org": {org}}`; caller becomes `owner`
+- `400 validation_error` · `401` · `409 slug_taken`
+
+### `GET /api/orgs` — auth
+`200` paginated; items are `{org}` fields plus `"role": "owner" | "staff"` of the caller. Only orgs the caller belongs to.
+
+### `GET /api/orgs/{orgId}` — member
+`200 {"org": {org}}` · `401` · `404` (non-member or unknown)
+
+### `GET /api/orgs/{orgId}/members` — member
+`200` paginated list of `{user, role}`, ordered by membership creation. · `401` · `404`
+
+### `POST /api/orgs/{orgId}/members` — owner
+Body `email` (string), `role` (`"owner"` | `"staff"`).
+- `201 {"user": {user}, "role": "staff"}`
+- Order: `401` → `404` (non-member caller) → `403 forbidden` (staff caller) → `400 validation_error` →
+  `404 not_found` (no user with that email, case-insensitive) → `409 already_member` (whatever the role)
+
+### `PATCH /api/orgs/{orgId}/members/{userId}` — owner
+Body `role` (`"owner"` | `"staff"`).
+- `200 {"user": {user}, "role": "owner"}`; setting the same role is a no-op 200
+- `401` → `404` (caller not member, or target not a member) → `403` → `400` → `409 last_owner` (demoting the last
+  owner, including two owners demoting each other concurrently — serialised by locking the org row `FOR UPDATE`, D-049)
+
+### `DELETE /api/orgs/{orgId}/members/{userId}` — owner
+- `204`; owners may remove themselves if another owner remains
+- `401` → `404` → `403` → `409 last_owner`
+
+---
+
+## Events and ticket types (SPEC:153–187)
+
+### Time zone rules (SPEC:168–175)
+- `timezone`: IANA name, validated with `Intl.DateTimeFormat` (unknown → `400 validation_error`). ≤ 64 chars.
+- `starts_at_local` / `ends_at_local`: `YYYY-MM-DDTHH:mm` or `YYYY-MM-DDTHH:mm:ss`, no offset/`Z` (offset → 400
+  `validation_error`). Echoed back as `YYYY-MM-DDTHH:mm` when seconds are 0, else with seconds (D-021).
+- Non-existent local time (DST gap) → `400 invalid_local_time`. Ambiguous (DST overlap) → earlier instant.
+- `ends_at` must be strictly after `starts_at` → else `400 validation_error`.
+- Precedence inside 400s: `validation_error` for shape/zone problems first, then `invalid_local_time`, then the
+  ends-after-starts check (D-022).
+
+### `POST /api/orgs/{orgId}/events` — owner, staff
+| Field | Type | Rules |
+|---|---|---|
+| `title` | string | required, 1–200 chars after trim |
+| `description` | string | optional, default `""`, ≤ 10,000 chars (D-020) |
+| `timezone` | string | required, IANA |
+| `starts_at_local` | string | required, local wall-clock |
+| `ends_at_local` | string | required, local wall-clock |
+
+- `201 {"event": {event}}` with `status: "draft"`, `cover_url: null`
+- `401` → `404` → `400 validation_error | invalid_local_time`
+  (staff and owners both allowed, so no 403 here)
+
+### `GET /api/orgs/{orgId}/events` — member
+`200` paginated, all statuses. · `401` · `404`
+
+### `GET /api/orgs/{orgId}/events/{eventId}` — member
+`200 {"event": {event}, "ticket_types": [{ticket_type}, ...]}` any status; ticket types oldest first, not paginated.
+· `401` · `404` (unknown, other org, or caller not member)
+
+### `PATCH /api/orgs/{orgId}/events/{eventId}` — owner, staff
+Any subset of the create fields; only sent fields change. `null` for a field → 400. Changing `timezone` alone
+recomputes `starts_at`/`ends_at` from the stored local times; the merged result is validated as on create.
+Empty body → 200, unchanged. Allowed on draft and published events.
+- `200 {"event": {event}}`
+- `401` → `404` → `400` → `409 event_cancelled`
+
+### `POST /api/orgs/{orgId}/events/{eventId}/publish` — owner, staff
+- `200 {"event": {event}}`; already published → 200, nothing changes
+- `401` → `404` → `409 event_cancelled` → `409 no_ticket_types`
+
+### `POST /api/orgs/{orgId}/events/{eventId}/cancel` — owner
+- `200 {"event": {event}}` with `status: "cancelled"`. Works on drafts and on events that already started.
+- In one transaction (D-037):
+  - every non-void ticket (valid or checked_in, comps included) → `void`;
+  - every order in `paid` or `partially_refunded` gets **one** refund covering its remaining non-void tickets, with one
+    `refund` ledger entry and one `order.refunded` webhook, and becomes `refunded`. This includes free orders
+    (total 0): their refund and ledger entry are **0 cents** (D-048);
+  - `pending` orders (never paid, including ones whose card was declined) → `cancelled`, hold released, with no
+    refund, no ledger entry and no `order.refunded`;
+  - comps (no order) are only voided: no refund, no ledger entry;
+  - the event's waitlists are cleared, and nobody is promoted.
+  
+  Then `event.cancelled` fires.
+- `401` → `404` → `403 forbidden` (staff) → `409 event_cancelled` (already cancelled)
+
+### `POST /api/orgs/{orgId}/events/{eventId}/ticket-types` — owner, staff
+| Field | Type | Rules |
+|---|---|---|
+| `name` | string | required, 1–200 chars after trim; unique per event, case-insensitive (D-024) |
+| `price_cents` | integer | required, 0–100,000,000 inclusive |
+| `quantity` | integer | required, 1–1,000,000 inclusive |
+| `max_per_order` | integer | optional, 1–1,000 inclusive, default **10** |
+| `sales_start` | string \| null | optional, ISO 8601 with `Z` or offset; stored UTC |
+| `sales_end` | string \| null | optional, as above; if both set, `sales_end` > `sales_start` (D-025) |
+
+Sales are open when `(sales_start is null or now ≥ sales_start) and (sales_end is null or now < sales_end) and
+now < event.starts_at` (D-026). This gates new orders (`POST .../orders`) only. It doesn't gate paying an existing
+pending order or waitlist promotion (D-036). Creating ticket types is allowed on draft and published events.
+- `201 {"ticket_type": {ticket_type}}`
+- `401` → `404` → `400` → `409 event_cancelled`
+
+### `PATCH /api/orgs/{orgId}/events/{eventId}/ticket-types/{ttId}` — owner, staff
+Any subset of create fields; only sent fields change. Price changes affect new orders only.
+- `200 {"ticket_type": {ticket_type}}`
+- `401` → `404` → `400` → `409 event_cancelled` → `409 quantity_below_sold` (new quantity < sold + held; equal is OK)
+
+### `GET /api/events` — no auth
+`200` paginated list of **published** events (`{event}` objects). `?org=<slug>` filters to one org; unknown slug →
+empty list (`{"items": [], "next_cursor": null}`), not 404.
+
+### `GET /api/events/{eventId}` — no auth
+`200 {"event": {event}, "ticket_types": [...]}` for published events. Draft, cancelled or unknown → `404`.
+
+---
+
+## Webhooks (SPEC:317–341)
+
+Event types: `order.paid`, `order.refunded`, `ticket.checked_in`, `waitlist.promoted`, `event.cancelled`.
+
+### `POST /api/orgs/{orgId}/webhooks` — owner
+| Field | Type | Rules |
+|---|---|---|
+| `url` | string | ≤ 2,048 chars, scheme `http` or `https`, no userinfo; host must not resolve to a blocked address unless listed in `WEBHOOK_ALLOWED_HOSTS` |
+| `events` | string[] | 1–5 items, each one of the five types; duplicates removed |
+
+- `201 {"webhook": {webhook}, "secret": "<64 hex chars>"}` — the only time the secret is returned
+- `401` → `404` → `403` → `400 validation_error` (bad scheme, blocked/unresolvable host, unknown event type)
+
+Blocked addresses (registration **and** each delivery): loopback (`127.0.0.0/8`, `::1`), unspecified (`0.0.0.0/8`,
+`::`), private (`10/8`, `172.16/12`, `192.168/16`, `fc00::/7`), link-local (`169.254/16`, `fe80::/10`, which
+covers `169.254.169.254`), CGNAT `100.64/10`, multicast/reserved, IPv4-mapped IPv6 forms of all of these, and the
+name `metadata.google.internal`. A host resolving to several addresses is blocked if **any** is blocked. Delivery
+connects to the vetted IP (no second DNS lookup) to stop DNS rebinding. `WEBHOOK_ALLOWED_HOSTS` hostnames
+(exact, case-insensitive) skip the check.
+
+### `GET /api/orgs/{orgId}/webhooks` — owner
+`200` paginated list of `{webhook}` (no secrets). · `401` → `404` → `403`
+
+### `DELETE /api/orgs/{orgId}/webhooks/{webhookId}` — owner
+`204`; pending deliveries for it stop. · `401` → `404` → `403`
+
+### `GET /api/orgs/{orgId}/webhooks/{webhookId}/deliveries` — owner
+`200` paginated list of attempts (`status_code` null when there was no response). · `401` → `404` → `403`
+
+### Delivery
+- `POST <url>`, body `{"id": "<uuid, same on every retry>", "type": "order.paid", "created_at": "...", "data": {...}}`.
+- Headers: `Content-Type: application/json`, `X-Gatehouse-Timestamp: <unix seconds of this attempt>`,
+  `X-Gatehouse-Signature: sha256=<hex HMAC-SHA256(secret, timestamp + "." + raw_body)>`.
+- `data` per type (D-033): `order.paid` → `{order}`; `order.refunded` → `{order, refund}`;
+  `ticket.checked_in` → `{ticket}`; `waitlist.promoted` → `{order}`; `event.cancelled` → `{event}`.
+  Ticket objects in webhooks never contain `code`.
+- Success = 2xx within 5 s. Non-2xx, any 3xx (never followed), timeout or connection error = failure.
+  Max 5 attempts; after failed attempt *n* wait `WEBHOOK_RETRY_BASE_SECONDS × 2^(n−1)` s (2, 4, 8, 16 s by default).
+- Exactly one logical delivery per triggering action per webhook subscribed at that moment: events are written
+  to an outbox in the same transaction as the action, and delivered by a background worker (survives restarts).
+
+---
+
+## Orders and payments (SPEC:189–239)
+
+### `POST /api/events/{eventId}/orders` — auth
+Header `Idempotency-Key`: required, 1–255 chars, printable ASCII (0x20–0x7E) → else `400 validation_error`.
+
+| Field | Type | Rules |
+|---|---|---|
+| `items` | array | 1–50 lines (D-028) |
+| `items[].ticket_type_id` | string | must be a ticket type of this event → else `400 validation_error` |
+| `items[].quantity` | integer | ≥ 1 |
+
+Lines for the same ticket type are summed. Everything below runs in one transaction that first takes a
+transaction advisory lock on `(user, "create_order", key)` when the key is well-formed, so requests with the same key
+are handled one at a time (D-031).
+
+Check order:
+1. `401 unauthenticated`
+2. **Stored key found** for (user, key) → replay path, which checks only request-intrinsic things:
+   `400 validation_error` (key or body shape) → hash differs → `409 idempotency_conflict` → otherwise return the
+   **stored** status and body unchanged. Nothing else is evaluated: event status, ticket-type existence,
+   `max_per_order`, sales window and stock may all have changed since, and the replay still succeeds.
+3. No stored key → normal path:
+   1. `404 not_found` — event unknown, draft or cancelled
+   2. `400 validation_error` — body shape, Idempotency-Key, ticket type not in event
+   3. `400 max_per_order_exceeded` — summed quantity for a type > its `max_per_order`
+   4. `409 sales_closed` — any line outside its sales window, or event already started
+   5. `409 sold_out` — any line can't be filled; nothing is held
+   6. success: order and key row (with the response) are committed together
+
+"Same body" here means the same event id and the same multiset of `{ticket_type_id → total quantity}`. A
+replayed request whose hash matches is never re-validated against current rules (D-031).
+
+Success `201 {"order": {order}, "tickets": []}` with `status: "pending"` and `expires_at = now + ORDER_HOLD_SECONDS`.
+If `total_cents` is 0: `201` with `status: "paid"`, tickets issued (`tickets` filled, with codes), no ledger
+entry, `order.paid` fires (D-029).
+
+Idempotency details: keys are scoped per user and per endpoint and kept ≥ 24 h. Line order and splitting are
+ignored. Only 2xx responses are stored, so a failed request doesn't use up its key. Concurrent requests with the same
+key produce exactly one order: the advisory lock serialises them, so the second one sees the stored key and replays.
+Without the lock it could hit `sold_out` because the first took the stock.
+
+### `POST /api/orders/{orderId}/pay` — order's buyer
+Body `card_number` (string).
+1. `401`
+2. `404` — unknown order, or caller is neither buyer nor owner/staff of the event's org
+3. `403 forbidden` — caller is owner/staff of the org but not the buyer
+4. `400 invalid_card` — anything other than `"4242424242424242"` or `"4000000000000002"` (missing, non-string included)
+5. `409 invalid_order_state` — not `pending`, or `now ≥ expires_at` (even if still shown `pending`)
+6. `402 payment_declined` — card `4000000000000002`; order stays `pending`, nothing written
+- Success `200 {"order": {order}, "tickets": [...]}`: status `paid`, `paid_at` set, `card_last4: "4242"`, one ticket per
+  unit (`holder_email`/`holder_name` = buyer's), one `payment` ledger entry for `total_cents`, `order.paid` fires.
+  Concurrent pays: exactly one succeeds, the others get `409 invalid_order_state`.
+
+### `POST /api/orders/{orderId}/cancel` — order's buyer
+- `200 {"order": {order}}` status `cancelled`; inventory released immediately (waitlist first)
+- `401` → `404` → `403` (org member, not buyer) → `409 invalid_order_state` (not pending, or past `expires_at`)
+
+### `GET /api/orders/{orderId}` — buyer, or owner/staff of the event's org
+`200 {"order": {order}, "tickets": [...]}` · `401` · `404`. Codes included only if the caller is the buyer.
+
+### `GET /api/me/orders` — auth
+`200` paginated list of the caller's orders (`{order}` objects), all statuses.
+
+### `GET /api/me/tickets` — auth
+`200` paginated list of tickets whose `holder_email` equals the caller's email (case-insensitive), all statuses,
+with `code`.
+
+### `GET /api/orgs/{orgId}/orders` — owner, staff
+`200` paginated list of `{order}` for all of the org's events, all statuses. · `401` · `404`
+
+### Expiry
+A background sweeper (every 1 s) marks `pending` orders with `expires_at ≤ now` as `expired` and releases their
+inventory (waitlist first). Order creation, waitlist join and CSV import also expire overdue orders touching their ticket types first, in two
+phases that keep the lock order (D-053), so a stale hold almost never causes a false `sold_out`. Pay and cancel compare `expires_at` with `clock_timestamp()` **after** taking
+the order lock, not with the transaction-start `now()`, so a request that waited on a lock past `expires_at` gets 409
+(D-051). An order is never both paid and expired: pay and the sweeper lock the same rows in the same order (see
+ARCHITECTURE "Lock order").
+
+---
+
+## Refunds, ledger and waitlist (SPEC:241–274)
+
+### `POST /api/orgs/{orgId}/orders/{orderId}/refunds` — owner
+Header `Idempotency-Key` (same rules as orders). Body `ticket_ids`: 1–1,000 strings, duplicates removed.
+Same per-key advisory lock as orders, with scope `refund` (D-031).
+1. `401` → `404` (non-member, or order not for this org's events) → `403` (staff). Access checks always apply,
+   on replays too (authorisation can change; a demoted owner can't replay a refund).
+2. **Stored key found** → `400` (key or body shape) → `409 idempotency_conflict` if the hash differs → otherwise
+   the stored `201` body. Order state and ticket states are **not** re-checked: a replay after the order became
+   `refunded` still returns the original 201.
+3. No stored key → `400 validation_error` (any ticket id not a ticket of this order) → `409 invalid_order_state`
+   (order not `paid` / `partially_refunded`) → `409 already_refunded` (a ticket already void) →
+   `409 ticket_checked_in` (a ticket checked in). Nothing is refunded if any check fails.
+- Success `201 {"refund": {refund}, "order": {order}}`: amount = sum of those tickets' prices (can be **0** for
+  free tickets, D-048); tickets → `void`; inventory released (waitlist first, D-036); order → `refunded` if all its
+  tickets are void else `partially_refunded`; exactly one `refund` ledger entry (0-cent entries included);
+  `order.refunded` fires.
+- Free orders (total 0, status `paid`) can be refunded like any paid order: refund and ledger entry of 0 cents.
+
+### `GET /api/orgs/{orgId}/ledger` — owner
+`200 {"items": [{ledger entry}], "next_cursor": ..., "summary": {"gross_cents": n, "refunded_cents": n, "net_cents": n}}`.
+`summary` covers the whole org whatever page is requested. Items and summary are read in one `REPEATABLE READ`
+snapshot so they agree with each other. 0-cent refund entries appear in `items` and add 0 to the summary.
+· `401` → `404` → `403`
+
+### `POST /api/events/{eventId}/ticket-types/{ttId}/waitlist` — auth
+1. `401` → `404` (event not published/unknown, or ticket type not in event)
+2. `409 sales_closed` (event started) → `409 not_sold_out` (`remaining > 0`) → `409 already_on_waitlist`
+- `201 {"position": 1}`
+
+### `DELETE /api/events/{eventId}/ticket-types/{ttId}/waitlist` — auth
+`204` · `401` · `404` (event/type not found, or caller not on the list)
+
+### `GET /api/events/{eventId}/ticket-types/{ttId}/waitlist/me` — auth
+`200 {"position": n}` · `401` · `404` (not on the list)
+
+### Waitlist contract (D-036)
+
+**Ordering**
+- One list per ticket type. Each entry gets a strictly increasing `seq` (identity column) when it is inserted. The
+  insert happens while the ticket type row is locked, so `seq` order = the order joins were committed. Ties are impossible.
+- `position` = 1 + number of entries on the same ticket type with a smaller `seq`. It is computed when read, never
+  stored, so leaving or promotion moves everyone behind up by one with no renumbering writes.
+- The `position` returned by join is the position at commit. 50 parallel joins on one ticket type return exactly
+  the positions 1..50, each once.
+- A user is on a given list at most once (`UNIQUE (ticket_type_id, user_id)`). Holding tickets or pending orders
+  for that type doesn't stop them joining. Leaving and re-joining puts them at the back.
+
+**What counts as a release** (each released unit is handled once, inside the transaction that releases it)
+| Trigger | Released units | Promotes? |
+|---|---|---|
+| Buyer cancels a pending order (incl. a promoted one) | its quantity per ticket type | yes |
+| Pending order expires (sweeper or inline sweep) | its quantity per ticket type | yes |
+| Refund voids tickets | 1 per voided ticket | yes |
+| Event cancelled | everything | **no**: lists are cleared |
+| Ticket type `quantity` raised, comp import, order creation failure | n/a | no (not a release) |
+
+**Promotion algorithm.** For ticket type T with *k* released units, in the releasing transaction, which already holds
+T's row lock:
+1. Promotion is **unconditional** while anyone is waiting (SPEC:272–274). It doesn't depend on the event start,
+   `sales_start` or `sales_end`. The event is always `published` here: drafts can't have a waitlist (join needs
+   published) and event cancel clears the lists in a transaction that excludes every release (L2). Joining after the
+   start is refused (409 `sales_closed`, SPEC:270), so after the start a list can only shrink.
+2. Take the first `min(k, list length)` entries by `seq` (`ORDER BY seq LIMIT k FOR UPDATE`). For each, in `seq` order:
+   delete the entry; create an order for that user with one line `{T, quantity 1, unit_price_cents = T's current
+   price}`, no idempotency key; `held_count += 1` (or `sold_count += 1` and a ticket issued when the price is 0, with
+   status `paid`, `expires_at: null`, no ledger entry); emit `waitlist.promoted` `{order}` (plus `order.paid` when free).
+3. Units left over (k − promoted) go back to stock, so `remaining` only rises once the list is empty.
+- A promoted order is an ordinary order: the user pays or cancels it with the normal endpoints, and it expires after
+  `ORDER_HOLD_SECONDS`, which releases the unit again and promotes the next person. Paying it is allowed after the
+  event start: pay checks only status and `expires_at` (SPEC:226, 232), not the sales window.
+- Timing: cancel and refund promote synchronously, so the promoted order exists when the response returns. Expiry
+  promotes within 2 s of `expires_at` (sweeper interval 1 s), and also immediately when an order or waitlist request
+  touches that ticket type.
+
+**Join / leave / me vs. promotion:** join, leave and promotion all take T's row lock, so a user who leaves at the same
+moment as a promotion is either promoted (and not on the list) or gone (and the next person is promoted). Never both.
+
+---
+
+## Check-in, attendees, CSV, covers (SPEC:276–315)
+
+### `POST /api/orgs/{orgId}/events/{eventId}/check-in` — owner, staff
+Body `code` (string, 1–200 chars).
+- `200 {"ticket": {ticket}}` with `status: "checked_in"`, `checked_in_at` set; `ticket.checked_in` fires
+- `401` → `404` (org/event, or unknown code, or code for another event) → `400` → `409 ticket_void` →
+  `409 already_checked_in`. Concurrent scans of one code: exactly one 200.
+
+### `GET /api/orgs/{orgId}/events/{eventId}/attendees` — owner, staff
+`200` paginated list of tickets (all statuses, no `code`). `?q=` (≤ 200 chars): case-insensitive substring of
+`holder_name` or `holder_email`; `%`, `_` and `\` matched literally.
+
+### `POST /api/orgs/{orgId}/events/{eventId}/attendees/import` — owner, staff
+`multipart/form-data`, field `file`: UTF-8 CSV (BOM allowed), header row `email,name,ticket_type` (any column
+order, case-insensitive headers), RFC 4180 quoting.
+- `200 {"imported": 3, "errors": [{"row": 2, "reason": "invalid email"}]}`; `row` counts data rows from 1
+- Each valid row → one complimentary ticket (price 0, `order_id: null`, no ledger entry) for that holder.
+  Invalid rows (bad email, empty/too-long name, unknown ticket type name, wrong column count) are skipped and reported.
+- `401` → `404` → `413 payload_too_large` (file > 1,048,576 bytes, or > 1,000 data rows) →
+  `400 validation_error` (not multipart, no `file`, missing header columns) → `409 event_cancelled` →
+  `409 sold_out` (valid rows need more than `remaining` of any type: nothing created)
+
+### `GET /api/orgs/{orgId}/events/{eventId}/attendees.csv` — owner, staff
+`200`, `Content-Type: text/csv; charset=utf-8`, header `ticket_id,email,name,ticket_type,status,checked_in_at`,
+every ticket of the event in every status, oldest first. Cells starting with `=`, `+`, `-`, `@`, tab or CR are
+prefixed with `'`; every cell is quoted (D-038). · `401` · `404`
+
+### `PUT /api/orgs/{orgId}/events/{eventId}/cover` — owner, staff
+`multipart/form-data`, field `file`. Type sniffed from magic bytes only (PNG `89 50 4E 47 0D 0A 1A 0A`, JPEG `FF D8 FF`).
+- `200 {"cover_url": "/api/events/<eventId>/cover"}`; replaces any previous cover
+- `401` → `404` → `413 payload_too_large` (> 5,242,880 bytes) → `400 unsupported_media_type` /
+  `400 validation_error` (no file) → `409 event_cancelled` (D-039)
+
+### `GET /api/events/{eventId}/cover` — no auth
+`200` image bytes with `Content-Type: image/png` or `image/jpeg`, `X-Content-Type-Options: nosniff`.
+`404` if the event isn't published or has no cover.

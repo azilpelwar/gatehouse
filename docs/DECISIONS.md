@@ -1,0 +1,354 @@
+# Decisions
+
+Judgment calls where SPEC.md was silent, ambiguous, or conflicts with a harness default. SPEC.md wins over the
+harness defaults wherever it is explicit. Line references are to `SPEC.md`.
+
+## Suspicious spec content
+
+None found. `./scripts/spec-scan.sh SPEC.md` returned 22 hits, all benign product text: hackathon rules (line 15
+mentions CLAUDE.md as an allowed harness file), webhook features (lines 45–46, 103, 114, 187, 272, 317–341),
+`DELETE .../webhooks` (323), the API URL (32) and the no-credentials requirement (349). Line 22 asks the
+*participant* to email a repo link. That is a submission step for the human. The agent does not send anything.
+
+---
+
+## D-001 UI layer: no
+- Context: SPEC:7 "There is no frontend: the API is what gets tested and scored."
+- Decision: API only. No `docs/SCREENS.md`, no `web/`.
+
+## D-002 Error shape: exactly `{"error": {"code", "message"}}`, from every source
+- Context: SPEC:48–84 says every non-2xx response has this body. The harness example adds `details`, and the first
+  plan also allowed an extra `details` key. That is inconsistent with "this body".
+- Decision: exactly two keys, `code` and `message`, nothing else. Field paths for validation errors go in the
+  message text (`"items.0.quantity: must be at least 1"`). One error formatter handles every source: our
+  AppErrors, zod, JSON parse errors, body limit (413), multipart limits (413), the JWT plugin (401),
+  `@fastify/rate-limit` (429, whose default body differs), the not-found handler (404) and 500s
+  (`internal_error`, generic message, details only in logs). Content type is always `application/json`. A scaffold
+  test asserts the exact key set for each of these sources.
+- Trade-off: `internal_error` isn't in the spec's list, but the spec defines no 500 code. Clients get less
+  structured field errors.
+
+## D-003 Pagination follows the spec
+- Context: SPEC:86. The harness default (limit 20, newest first) conflicts.
+- Decision: `limit` default 50, max 100 (clamped), < 1 or non-integer → 400; opaque cursor = base64url of
+  `(created_at, id, list-scope)` plus an HMAC. A bad signature, a cursor from another list, or garbage → 400.
+  Order `created_at ASC, id ASC`.
+
+## D-004 Port 8080, `/api` prefix, health at `/api/health`
+- Context: SPEC:32–33. The harness scripts (`scripts/fresh-clone-check.sh`, `Makefile` `BASE_URL`) assume port
+  3000, `/health` and a 180 s timeout.
+- Decision: the app listens on 8080 inside and outside the container. With the human's approval (2026-12-05) the
+  harness defaults were changed to match the spec: `scripts/fresh-clone-check.sh` now uses `PORT=8080`, probes
+  `/api/health` and has `TIMEOUT=60`, and `Makefile` `BASE_URL` and `load/smoke.js` default to port 8080. Release
+  gates are in PLAN.md "Release gates" (D-052).
+
+## D-005 Tokens: 24 h JWT backed by a sessions row
+- Context: SPEC:146 says tokens expire after 24 h and are rejected after logout. The harness default says `exp` ≤ 1 h.
+- Decision: SPEC wins. HS256 JWT with `exp` = 24 h and `jti` = `sessions.id`. Every authenticated request checks
+  that the session exists, isn't revoked and hasn't expired. `alg` pinned to HS256.
+- Trade-off: one indexed DB read per authenticated request.
+
+## D-006 No committed secrets
+- Context: SPEC:349 says no hardcoded credentials, config from env in `docker-compose.yml`.
+- Decision: `JWT_SECRET` and `CURSOR_SECRET` are read from env if set. If not, a 32-byte random value is generated on
+  first boot and stored in `app_secrets`, so it survives `docker compose restart` and is reset by `down -v`. The
+  Postgres password in compose comes from `${POSTGRES_PASSWORD:-…}` and the DB port is not published to the host.
+
+## D-007 Password length 10–1,024 characters
+- Context: SPEC:143 (the harness default is a minimum of 8). Counted in characters (JS string length), inclusive.
+  Stored with scrypt and a per-user salt, compared with `timingSafeEqual`. A dummy hash is computed for unknown
+  emails so login timing doesn't reveal whether the email exists.
+
+## D-008 Malformed IDs return 404, not 400
+- Context: SPEC:37 (IDs are opaque) and SPEC:69 (404 comes before 400). The harness default is 400 for a bad UUID.
+- Decision: a path id that isn't a UUID is treated as a resource that doesn't exist → 404 `not_found`. The value
+  never reaches SQL as a uuid cast.
+
+## D-009 Body validation runs after access checks
+- Context: SPEC:69 says the order is 401 → 404 → 403 → 400 → 409.
+- Decision: auth runs in `onRequest`. Org/event/order lookup and role checks run in `preHandler`. Zod body
+  validation runs in the handler, after them. Body-parse failures (bad JSON) are deferred the same way: the content
+  parser records the error and the handler reports it as 400 after the access checks.
+
+## D-010 Malformed JSON and wrong Content-Type return 400 `validation_error`
+- Context: SPEC:350 (malformed input → 4xx). Fastify returns 415 for an unknown content type by default.
+- Decision: map both to 400 `validation_error`. A route with no body ignores the body.
+
+## D-011 Body size limits
+- JSON bodies: 100 KB → 413 `payload_too_large`. Multipart: CSV import 1 MiB (SPEC:303) and cover 5 MiB (SPEC:313).
+  Over the limit → 413. Strings have max lengths (titles 200, description 10,000, email 254, URL 2,048).
+
+## D-012 Rate limiting
+- Context: SPEC:147 requires a per-email failed-login lockout. The harness default (10/min per IP on `/auth/*`) would
+  break the hidden test suite, which registers and logs in many users from one IP and runs 50 concurrent clients.
+- Decision: implement SPEC:147 exactly (DB-backed, not in memory). Add a global per-IP limiter with a high default
+  (`RATE_LIMIT_PER_MINUTE`, default 20,000), as a backstop against floods only. Over the limit → 429 `rate_limited`.
+- Trade-off: weaker protection against credential stuffing across many emails. Listed in README limitations.
+  **Open question for the human.**
+
+## D-013 Email casing
+- Stored as registered (trimmed). Uniqueness via a unique index on `lower(email)`. All lookups (login, add member,
+  `/me/tickets` holder match) compare lowercased. Responses show the stored form.
+
+## D-014 Logout revokes only the presented token
+- SPEC:146 says "that token is rejected". Other sessions of the same user stay valid.
+
+## D-015 Failed-login lockout counting and concurrency
+- Context: SPEC:147 "More than 10 failed logins for one email within 60 seconds returns 429."
+- Decision: before checking the password, count failures for `lower(email)` in the last 60 s. If the count is
+  **≥ 10**, return 429, so attempts 1–10 can each fail with 401 and attempt 11 onward gets 429. The 429 itself isn't
+  recorded as a failure, so the lock lifts 60 s after the 10th-most-recent failure. Applies to unknown emails too, so
+  the behaviour reveals nothing. A successful login doesn't clear past failures.
+- Concurrency: a count-then-insert would let N parallel wrong guesses all see "< 10" and all get 401. That is
+  unbounded guessing. Rule: each login runs in one short transaction holding `pg_advisory_xact_lock(hash('login',
+  lower(email)))` across count → scrypt verify → failure insert. Attempts for one email are therefore strictly
+  serial: with N parallel wrong attempts exactly `min(N, 10)` get 401, and a right password racing them gets 200
+  only if fewer than 10 failures precede it. Different emails don't contend.
+- Trade-off: a login holds a pool connection for the scrypt time (~50 ms). Only same-email logins queue. A flood on
+  one email ties up at most the connections of that flood, and the global per-IP limiter (D-012) caps that. The other
+  reading (the 11th failure is a 401 and the 12th is a 429) is possible; the chosen one matches "more than 10 failed → 429".
+
+## D-016 Missing login fields return 400
+- A body without `email`/`password` strings is 400 `validation_error`, not 401.
+
+## D-017 Org objects
+- `GET /api/orgs/{id}` returns `{org}` without `role`. `GET /api/orgs` items add the caller's `role` (SPEC:134).
+
+## D-018 Slugs are not lowercased for you
+- An uppercase slug is 400 `validation_error` (SPEC:148 "lowercase letters, digits and hyphens").
+
+## D-019 Members
+- Add: `201 {user, role}`. PATCH to the same role: 200 no-op. A user holds only one role (SPEC:90).
+- Every membership change locks the **org row** `FOR UPDATE` (L1, D-049) and counts owners inside that transaction,
+  so concurrent mutual demotions (SPEC:150) serialise and the second gets `last_owner`.
+- An owner removing or demoting themselves is allowed while another owner remains.
+
+## D-020 Event `description` is optional
+- Default `""`, max 10,000 characters. `title` is required, 1–200 characters.
+
+## D-021 Local time format
+- Accept `YYYY-MM-DDTHH:mm` or `YYYY-MM-DDTHH:mm:ss`. Anything with `Z`, an offset or fractions → 400. Echoed as
+  `YYYY-MM-DDTHH:mm` when the seconds are 0 (as in SPEC:171), otherwise with seconds. Conversion uses
+  `Intl.DateTimeFormat` (no tz library): a candidate instant is round-tripped to wall time. If no instant maps to
+  the input, it falls in a DST gap → `invalid_local_time`. If two map, take the earlier (SPEC:174).
+
+## D-022 Order of 400s on event bodies
+- Shape and unknown timezone (`validation_error`) → DST gap (`invalid_local_time`) → `ends_at > starts_at`
+  (`validation_error`).
+
+## D-023 PATCH on events and ticket types
+- Only sent fields change. `null` → 400. The merged event is re-validated. A timezone change re-derives the UTC
+  times from the stored local times. Allowed on drafts and published events. Cancelled → 409 `event_cancelled`.
+- Lowering `quantity` to exactly sold + held is allowed. Below that → 409 `quantity_below_sold`.
+
+## D-024 Ticket type names are unique per event (case-insensitive)
+- CSV import resolves `ticket_type` by name (SPEC:299), so names must be unambiguous. A duplicate is 400
+  `validation_error` (the spec has no 409 code for it).
+
+## D-025 Sales window validation
+- `sales_start`/`sales_end` must be ISO 8601 with `Z` or an offset (stored UTC). If both are set, `sales_end` must be
+  after `sales_start`, otherwise 400. A `sales_end` after the event start is accepted, and the event start still closes sales.
+
+## D-026 Sales window edges
+- Open when `sales_start ≤ now < min(sales_end, starts_at)`, with null bounds ignored. Start inclusive, end exclusive.
+
+## D-027 `expires_at` on orders that skip pending
+- Orders created directly as `paid` (total 0) have `expires_at: null`.
+
+## D-028 Order body limits
+- `items` has 1–50 lines. `quantity` is an integer ≥ 1. A summed quantity over `max_per_order` is 400
+  `max_per_order_exceeded` (checked before sales window and stock).
+
+## D-029 Free orders fire `order.paid`
+- A total-0 order (including a promoted free waitlist order) is paid, so `order.paid` fires. A promoted order also
+  fires `waitlist.promoted`.
+
+## D-030 Who sees ticket codes
+- `code` appears only to the buyer (order views, pay response) and the holder (`/me/tickets`). Org views (attendees,
+  CSV export, org order views by non-buyers, check-in response) and webhooks omit it. Least exposure; staff scan
+  the code from the attendee.
+
+## D-031 Idempotency: replays never re-check mutable business rules
+- Scope: `(user_id, endpoint, key)`, so the same key for an order and a refund doesn't collide. Key: 1–255 chars of
+  0x20–0x7E. Retention ≥ 24 h (purged after 48 h).
+- Request hash: path ids + normalised body (lines summed per ticket type and sorted; refund ticket ids deduped and
+  sorted). Computed from the request alone, never from DB state.
+- Problem in the first plan: business checks (event status, ticket type existence, `max_per_order`, sales window,
+  stock, order state) ran *before* the key lookup. A legitimate retry after an organiser lowered `max_per_order`, after
+  sales closed, after the last unit sold (to that very request) or after the order was refunded would get 400/409
+  instead of the original response, breaking SPEC:218 "returns the original response with the same status code".
+- Decision: each keyed request starts with `pg_advisory_xact_lock(hash(user, endpoint, key))`, then looks the key up.
+  - Found: only request-intrinsic checks run (header/body shape → 400, hash mismatch → 409 `idempotency_conflict`).
+    Then the stored status and body are returned as stored. No business rule is re-evaluated.
+  - Not found: full normal checks, and the key row (with the response) is inserted in the same transaction as the
+    write. A failed request rolls back and stores nothing (SPEC:220).
+  - Authentication (401) and, for refunds, org access and the owner role (404/403) **are** re-checked on replay.
+    They are security boundaries, not business state.
+- Concurrency: the advisory lock serialises same-key requests, so the second always sees the first's stored row.
+  Without it, the second could fail `sold_out` because the first took the stock.
+- Trade-off: a replay can return a response that describes an old state (e.g. `status: "pending"` for an order paid
+  since). That is what "original response" means. Clients call `GET /api/orders/{id}` for the current state.
+
+## D-032 Inventory accounting
+- `ticket_types.sold_count` (non-void tickets, comps included) and `held_count` (units in `pending` orders) change
+  only under `SELECT ... FOR UPDATE` on the ticket type rows, locked in id order. A DB `CHECK (sold + held ≤ quantity)`
+  is the last line of defence against oversell. `remaining = quantity − sold_count − held_count`.
+- A pending order past `expires_at` still counts as held until it is swept. The sweeper runs every 1 s, and order
+  creation, waitlist join and CSV import first expire overdue orders touching their types (two-phase, D-053). So a waitlisted person is promoted before the
+  unit can go back on public sale (SPEC:274).
+
+## D-033 Webhook `data` payloads
+- `order.paid` `{order}`, `order.refunded` `{order, refund}`, `ticket.checked_in` `{ticket}`, `waitlist.promoted`
+  `{order}`, `event.cancelled` `{event}`. Ticket objects never include `code` (SPEC:331).
+
+## D-034 Webhook storage and fan-out
+- The secret is 32 random bytes as hex, stored as-is because it is needed to sign. It is never returned after create.
+- The webhooks subscribed at the moment of the action receive the event (fan-out rows are written in the action's
+  transaction). Deleting a webhook soft-deletes it and stops its pending deliveries. Its deliveries endpoint then 404s.
+- Each attempt signs with that attempt's timestamp. The body is identical on every retry.
+
+## D-035 Payment check order
+- 404/403 → `invalid_card` (400) → `invalid_order_state` (409, includes past `expires_at`) → `payment_declined` (402).
+  Any `card_number` other than the two test cards (wrong type and missing included) is `invalid_card`.
+
+## D-036 Waitlist ordering and promotion
+- Full contract in docs/API.md "Waitlist contract". Summary:
+- Order: a strictly increasing `seq` identity column assigned under the ticket type's row lock, so FIFO equals commit
+  order with no ties. Position = 1 + entries with a smaller `seq`, computed on read.
+- Releases that promote: buyer cancel, expiry, refund (SPEC:272). Not releases: event cancel (lists cleared), raising
+  `quantity`, failed order creation.
+- **Promotion is unconditional** while the list is non-empty: one person per released unit, in `seq` order, in the
+  releasing transaction. Neither the event start nor the sales window stops it.
+  - Revised from the first plan, which also required "event not started" and otherwise returned the unit to stock.
+    That condition isn't in the spec, and it broke SPEC:274 ("released inventory goes back on public sale only when
+    the waitlist is empty"). It also stranded people on the list after the start.
+  - The event can only be `published` here: drafts have no lists, and cancel clears them under an exclusive event lock.
+  - The promoted order is quantity 1 at the current price, with no idempotency key, and is paid immediately when free.
+    It is payable after the event start, because pay checks only status and `expires_at` (SPEC:226, 232). If ignored, it
+    expires and the next person is promoted.
+- Trade-off: someone may be offered a ticket after the event started. That is the literal spec behaviour; the offer
+  costs them nothing and lapses after `ORDER_HOLD_SECONDS`.
+- Joining needs the ticket type to belong to a published event (else 404). If the event has started → 409
+  `sales_closed` (SPEC:270). If `remaining > 0` → 409 `not_sold_out`. A duplicate → 409 `already_on_waitlist`. Join, leave
+  and promotion all hold the type's row lock, so a leave racing a promotion has one clear outcome.
+- Cancel and refund promote synchronously. Expiry promotes within 2 s of `expires_at`.
+
+## D-037 Event cancellation details
+- One transaction, using the lock order in ARCHITECTURE (L2 update → L3 → L4 → L5).
+- Every order in `paid` or `partially_refunded` gets one refund for its remaining non-void tickets (checked-in
+  included), one `refund` ledger entry and one `order.refunded` event, and becomes `refunded`. **Free orders**
+  (total 0) follow the same rule: a 0-cent refund, a 0-cent ledger entry and `order.refunded` (D-048). One code
+  path for every paid order, and a free order's history shows why it changed state.
+- Complimentary tickets (no order) are voided with no refund and no ledger entry. Pending orders → `cancelled`.
+  Waitlist rows deleted, nobody promoted. `event.cancelled` fires last.
+- Confirmed by the human (2026-12-05): free paid orders are refunded (0 cents), not only voided. The spec doesn't
+  cover this case. SPEC:187 refunds what "was paid for", SPEC:213 makes total-0 orders `paid`, and SPEC:259 says every
+  refund writes a ledger entry and fires `order.refunded`. `refunded_cents` is unaffected.
+- When it happens: a free ticket type bought directly, or a free waitlist promotion (SPEC:272). A paid order holding
+  some free tickets gets one refund in which the free tickets add 0.
+- **Failed payments are not refunded.** A declined card (SPEC:225) leaves the order `pending`: no money taken, no
+  tickets, no payment entry. Cancellation sets it to `cancelled` and releases the hold, with no refund, no ledger
+  entry and no `order.refunded` (SPEC:187 "cancels pending orders"). Refunding it would add `refunded_cents` for money
+  never collected and break SPEC:266.
+
+## D-038 CSV export safety
+- Every cell is double-quoted with `"` doubled. Cells starting with `=`, `+`, `-`, `@`, TAB or CR get a leading `'`.
+  `checked_in_at` is ISO or empty.
+
+## D-039 Imports and covers on cancelled events
+- Both return 409 `event_cancelled`, consistent with SPEC:181 (no changes to a cancelled event). Import and cover
+  upload are allowed on drafts.
+
+## D-040 CSV import parsing
+- UTF-8 with an optional BOM. RFC 4180 quoting, `\n` or `\r\n` line ends. The header must contain `email`, `name`,
+  `ticket_type` (any order, case-insensitive), else 400. Fully blank lines are ignored and not counted as rows.
+  Row errors: `invalid email`, `name is required`, `name too long`, `unknown ticket type`, `wrong number of columns`.
+  Invalid UTF-8 → 400.
+
+## D-041 Attendee list
+- All tickets of the event in every status, oldest first, without `code`. `?q=` escapes `\`, `%` and `_`, then uses
+  `ILIKE`.
+
+## D-042 Refund input
+- `ticket_ids` 1–1,000, duplicates removed. Any id not belonging to this order (malformed included) → 400. That
+  check comes before order state (SPEC:69 puts 400 before 409). Among ticket 409s: `already_refunded` then
+  `ticket_checked_in`.
+
+## D-043 Covers stored in Postgres
+- `bytea` in `event_covers`, so they persist across restarts with no extra volume. Served with the sniffed content
+  type and `nosniff`.
+
+## D-044 Unknown routes
+- 404 `not_found` in the standard error shape. Wrong method on a known path → also 404.
+
+## D-045 Dependencies beyond the stack table
+- `@fastify/multipart` for the CSV import and cover uploads, which need multipart parsing with size limits. No tz
+  library (native `Intl`) and no CSV library (small RFC 4180 parser with unit tests).
+
+## D-046 Submission files
+- The hackathon wants `DECISIONS.md`, `README.md` and `HARNESS.md` at the repo root (SPEC:24–26). `docs/DECISIONS.md`
+  is the source of truth. `/docs` creates a root `DECISIONS.md` (copy) and `HARNESS.md`.
+
+## D-047 Ledger totals include cancellation refunds
+- `refunded_cents` sums every `refund` entry, including those from event cancellation (SPEC:266). Summary is
+  computed with `SUM ... FILTER` over the org's entries (indexed by `org_id`).
+
+## D-048 Zero-cent refunds are valid and always write a ledger entry
+- Context: SPEC:259 says each refund writes one `refund` ledger entry. The first schema had `CHECK (amount_cents > 0)`,
+  which would make refunding a free order (or only the free tickets of a mixed order) fail with a constraint error (500).
+- Decision: `CHECK (amount_cents >= 0 AND (type = 'refund' OR amount_cents > 0))`, so payment entries are still > 0
+  (free orders write no payment entry, SPEC:213) and refund entries may be 0. `refunds.amount_cents >= 0`.
+  Free paid orders can be refunded by the owner and are refunded on event cancellation (D-037). Both produce a
+  0-cent `refund` entry and an `order.refunded` webhook.
+- Effect on the invariant (SPEC:266): 0-cent entries add nothing to `refunded_cents`, so the summary still equals
+  the total price of tickets voided by refund or cancellation.
+
+## D-049 Global lock order
+- Context: the first plan defined locking per operation but not how operations interact (pay vs cancel, refund vs
+  check-in, expiry vs pay, quantity edit vs purchase, promotion vs waitlist leave).
+- Decision: one global order, L0 advisory key → L1 org → L2 event → L3 ticket types (sorted) → L4 orders (sorted) →
+  L5 tickets (sorted) → L6 waitlist. Every operation follows it, and state is re-checked after locking. The table
+  per operation and the resolved interactions are in docs/ARCHITECTURE.md "Lock order". Deadlock or serialisation
+  failures are retried 3 times as a safety net. Tests assert no retries happen in the interaction suite.
+
+## D-050 Unknown body fields are rejected with 400
+- Context: SPEC:350 lists "unexpected fields" as malformed input that must get a 4xx. The first plan (following the
+  harness default "strip unknown keys") would answer 2xx. The two disagree.
+- Decision: SPEC wins. Every JSON body schema is `.strict()` at every level → 400 `validation_error` naming the
+  field. Mass assignment is still impossible either way. Unknown query parameters are ignored. A body sent to a route
+  that takes none (logout, publish, event cancel, order cancel) is ignored.
+- Trade-off: deviates from the AGENTS.md "Unknown fields are stripped" non-negotiable. It is stricter, not weaker, so
+  the security intent holds. **Flagged for the human to confirm.**
+
+## D-051 One clock: the database
+- Expiry and sales-window comparisons use Postgres time. After acquiring locks, checks use `clock_timestamp()` rather
+  than `now()`, because `now()` is the transaction start time and is stale after waiting on a lock. `expires_at` is
+  written as `clock_timestamp() + ORDER_HOLD_SECONDS`. Tests for expiry set `ORDER_HOLD_SECONDS` to 1–2 s and poll,
+  rather than mocking a JS clock the DB doesn't see.
+
+## D-052 Release gates match the spec's startup and latency targets
+- Context: SPEC:33 requires health within 60 s at `/api/health`, and SPEC:347 requires p95 < 500 ms per route at 50
+  concurrent clients on a seeded org. The harness `scripts/fresh-clone-check.sh` probes `/health` on port 3000 with
+  a 180 s timeout, and `load/smoke.js` checks one blended p95 on an empty DB. Both could pass while the spec fails.
+- Decision: PLAN.md "Release gates" defines the gates: a 60 s boot probe of `GET /api/health` on 8080 measured from
+  `docker compose up` (cold build included and reported separately), and a k6 run with per-route thresholds on the
+  SPEC:347 dataset. `scripts/fresh-clone-check.sh` was updated for this with the human's approval. The k6 script and seed
+  live in `load/` (project files).
+- Revised (2026-12-05): the first script fix still counted loop iterations, not wall-clock time, had no curl timeout
+  (a hung connection could stall the loop) and started the clock after `up -d --build` returned, so build and
+  container start were free. A run could pass well after the spec's deadline. Now the clock starts just before
+  `docker compose build` + `up -d` and the deadline is checked against wall-clock time. `curl --max-time 2`. A result
+  after the deadline fails. Build and start→healthy times are printed separately. Images compose pulls by name are
+  pre-pulled outside the clock; the Dockerfile base-image pull is counted. `EXCLUDE_BUILD=1` exists for diagnosis only.
+
+## D-053 Inline expiry follows the lock order
+- Context: the first lock table had order creation lock only the requested ticket types (L3), then expire overdue
+  orders (L4). An overdue order spanning a type outside that set would then need a new L3 lock after L4. That goes
+  back up the lock order and can deadlock with the sweeper or a payment on the same order.
+- Decision: two-phase inline expiry (ARCHITECTURE "Inline expiry, two phases"). Discover overdue orders and **all**
+  their types without locks, then lock L3 on the union in one sorted batch, then L4 on the orders, re-check, expire.
+  Orders that turn overdue in between and fall outside the batch are left to the sweeper. The same rule applies to
+  pay, cancel, refund and the sweeper: they lock *all* of the order's types, not just some.
+- Trade-off: one extra unlocked read per order creation, and at most ~1 s of false `sold_out` in a rare race. Never
+  an oversell.
+
