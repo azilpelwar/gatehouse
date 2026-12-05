@@ -44,3 +44,30 @@ export function parseQuery<S extends z.ZodType>(request: FastifyRequest, schema:
   if (!result.success) throw errors.validation(formatZodError(result.error, 'query'));
   return result.data;
 }
+
+/**
+ * The body as a plain object, without validating it, for checks that must run before field validation (D-062):
+ * undefined when the JSON was malformed or the body isn't an object (parseBody then reports the 400).
+ */
+export function peekBody(request: FastifyRequest): Record<string, unknown> | undefined {
+  if (request.bodyParseError) return undefined;
+  const body = request.body;
+  return body !== null && typeof body === 'object' && !Array.isArray(body)
+    ? (body as Record<string, unknown>)
+    : undefined;
+}
+
+/**
+ * One field of the body, if the body is an object, the field is present and it passes `schema`; otherwise undefined
+ * (absent, malformed JSON, or wrong-typed: left to parseBody's 400).
+ */
+export function peekField<S extends z.ZodType>(
+  request: FastifyRequest,
+  field: string,
+  schema: S,
+): { value: z.infer<S> } | undefined {
+  const body = peekBody(request);
+  if (!body || !Object.hasOwn(body, field)) return undefined;
+  const result = schema.safeParse(body[field]);
+  return result.success ? { value: result.data } : undefined;
+}

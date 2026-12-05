@@ -12,6 +12,10 @@ import {
 import type { CursorPosition } from '../../lib/pagination.js';
 import type { OrgMember } from '../../plugins/org-access.js';
 import { lockMembershipShare, lockOrgKeyShare } from '../orgs/repo.js';
+import { canSee, eventTeamFilter, leads, loadAccess, type Access } from '../teams/access.js';
+import { findTeam, lockTeamPath } from '../teams/repo.js';
+import { isUuid } from '../../lib/ids.js';
+import type { Db } from '../../db/pool.js';
 import * as repo from './repo.js';
 import {
   SALES_END_AFTER_START,
@@ -29,6 +33,41 @@ const duplicateName = () => errors.validation('name: a ticket type with this nam
 function isUniqueViolation(err: unknown, constraint: string): boolean {
   const e = err as { code?: unknown; constraint?: unknown };
   return e.code === '23505' && e.constraint === constraint;
+}
+
+const teamNotFound = () => errors.notFound('Team not found');
+
+/** The team was deleted between our check and the insert/update (its FK lock decided the race): same 404. */
+function isTeamFkViolation(err: unknown): boolean {
+  const e = err as { code?: unknown; constraint?: unknown };
+  return e.code === '23503' && e.constraint === 'events_team_fkey';
+}
+
+/** A `team_id` from a body: a team of this org, else 404 (unknown, another org's, or not a UUID; D-062). */
+async function resolveTeamRef(db: Db, orgId: string, ref: string): Promise<string> {
+  const team = isUuid(ref) ? await findTeam(db, orgId, ref.toLowerCase()) : undefined;
+  if (!team) throw teamNotFound();
+  return team.id;
+}
+
+const notYourTeam = () => errors.forbidden('You can only create events for teams you belong to');
+const cannotMove = () => errors.forbidden("Only an org owner, or a lead of both teams, can change an event's team");
+
+/**
+ * Staff access to events depends on the team tree, so a staff write locks the path of every team its check reads
+ * (L2c, D-064) and only then loads its access: no move or delete of a team on those paths can commit until the write
+ * does, and a move that committed first is seen. Owners' access doesn't depend on the tree: no lock, no query.
+ */
+async function lockedAccess(
+  client: pg.PoolClient,
+  caller: OrgMember,
+  role: Access['role'],
+  teamIds: (string | null)[],
+): Promise<Access> {
+  if (role !== 'owner') {
+    for (const id of teamIds) if (id !== null) await lockTeamPath(client, id);
+  }
+  return loadAccess(client, caller.orgId, caller.userId, role);
 }
 
 /**
@@ -71,17 +110,23 @@ export function resolveTimes(zoneInput: string, startsLocal: string, endsLocal: 
  * Start of every write to an event: L2 event lock, then re-check that the caller is still a member and hold that
  * membership until commit (D-059). The route checked membership before the request queued for the lock; a caller
  * removed meanwhile gets 404, like any non-member (SPEC:119), and nothing changes.
+ *
+ * CR-1: the caller's team access is re-read under that membership lock (team membership changes take it FOR NO KEY
+ * UPDATE, D-064) and checked against the event's team as locked: an event they don't cover is 404 (rule 8).
  */
 async function lockEventAsMember(
   client: pg.PoolClient,
   caller: OrgMember,
   eventId: string,
   mode: 'update' | 'share',
-): Promise<repo.EventRow> {
+): Promise<{ event: repo.EventRow; access: Access }> {
   const event = await repo.lockEvent(client, caller.orgId, eventId, mode);
   if (!event) throw errors.notFound('Event not found');
-  if (!(await lockMembershipShare(client, caller.orgId, caller.userId))) throw errors.notFound('Org not found');
-  return event;
+  const role = await lockMembershipShare(client, caller.orgId, caller.userId);
+  if (!role) throw errors.notFound('Org not found');
+  const access = await lockedAccess(client, caller, role, [event.team_id]);
+  if (!canSee(access, event.team_id)) throw errors.notFound('Event not found');
+  return { event, access };
 }
 
 // ---- Events ----
@@ -90,39 +135,123 @@ async function lockEventAsMember(
  * Locks in the same order as member removal (D-059): L1 org (FOR KEY SHARE, the lock the events → orgs FK check needs)
  * → the caller's membership (FOR SHARE) → insert. A removal that committed first → 404, nothing created; a removal
  * that arrives later waits for this insert to commit.
+ *
+ * CR-1 `team_id`: 404 unless a team of this org; then 403 unless the caller may put events there: owners and staff in
+ * no team may pick any team, staff in teams only a team whose events they would cover. The insert's FK check
+ * key-shares the team row, so a concurrent team delete either sees this event (409 team_not_empty) or wins (404 here).
  */
 export async function createEvent(caller: OrgMember, body: CreateEventBody): Promise<repo.Event> {
   const times = resolveTimes(body.timezone, body.starts_at_local, body.ends_at_local);
-  return withTransaction(async (client) => {
-    if (!(await lockOrgKeyShare(client, caller.orgId))) throw errors.notFound('Org not found');
-    if (!(await lockMembershipShare(client, caller.orgId, caller.userId))) throw errors.notFound('Org not found');
-    const row = await repo.insertEvent(client, caller.orgId, {
-      title: body.title,
-      description: body.description,
-      ...times,
+  try {
+    return await withTransaction(async (client) => {
+      if (!(await lockOrgKeyShare(client, caller.orgId))) throw errors.notFound('Org not found');
+      const role = await lockMembershipShare(client, caller.orgId, caller.userId);
+      if (!role) throw errors.notFound('Org not found');
+      let teamId: string | null = null;
+      if (body.team_id !== null) {
+        teamId = await resolveTeamRef(client, caller.orgId, body.team_id);
+        const access = await lockedAccess(client, caller, role, [teamId]);
+        if (!canSee(access, teamId)) throw notYourTeam();
+      }
+      const row = await repo.insertEvent(client, caller.orgId, {
+        title: body.title,
+        description: body.description,
+        team_id: teamId,
+        ...times,
+      });
+      return repo.toEvent(row);
     });
-    return repo.toEvent(row);
-  });
+  } catch (err) {
+    if (isTeamFkViolation(err)) throw teamNotFound();
+    throw err;
+  }
 }
 
-export function listOrgEvents(orgId: string, limit: number, after: CursorPosition | undefined) {
-  return repo.listOrgEvents(pool, orgId, limit + 1, after);
+export function listOrgEvents(orgId: string, access: Access, limit: number, after: CursorPosition | undefined) {
+  return repo.listOrgEvents(pool, orgId, eventTeamFilter(access), limit + 1, after);
 }
 
-export async function getOrgEvent(orgId: string, eventId: string): Promise<EventWithTypes> {
+/** An event of the org that the caller covers (CR-1 rule 8); anything else is undefined (→ 404). */
+export async function findVisibleEvent(
+  orgId: string,
+  access: Access,
+  eventId: string,
+): Promise<repo.EventRow | undefined> {
   const event = await repo.findEventInOrg(pool, orgId, eventId);
+  return event && canSee(access, event.team_id) ? event : undefined;
+}
+
+export async function getOrgEvent(orgId: string, access: Access, eventId: string): Promise<EventWithTypes> {
+  const event = await findVisibleEvent(orgId, access, eventId);
   if (!event) throw errors.notFound('Event not found');
   const types = await repo.listTicketTypes(pool, eventId);
   return { event: repo.toEvent(event), ticket_types: types.map(repo.toTicketType) };
 }
 
 /**
+ * CR-1 "Events and teams": changing an event's team needs the owner role, or leading both the current and the new
+ * team (so never to or from no team). Anyone else who can see the event → 403. Sending the current value is no change.
+ * `next` is already resolved to a team of the org (or null).
+ */
+function checkTeamChange(access: Access, current: string | null, next: string | null): void {
+  if (next === current) return;
+  if (access.role === 'owner' || (leads(access, current) && leads(access, next))) return;
+  throw cannotMove();
+}
+
+// ---- Pre-checks (D-062) ----
+// Routes run these on the raw body, before field validation, when the reference can be read: tenant-scoped existence
+// (404) and authorization (403) come before unrelated 400s. They read without locks; the write re-checks everything
+// under its locks.
+
+/** POST /events with a string `team_id`: 404 unless a team of this org, 403 unless the caller may use it. */
+export async function precheckCreateTeam(orgId: string, access: Access, ref: string): Promise<void> {
+  const teamId = await resolveTeamRef(pool, orgId, ref);
+  if (!canSee(access, teamId)) throw notYourTeam();
+}
+
+/** PATCH /events/{id} with `team_id` (string or null): 404 for an unknown team, 403 for a change not allowed. */
+export async function precheckTeamChange(
+  orgId: string,
+  access: Access,
+  eventId: string,
+  ref: string | null,
+): Promise<void> {
+  const event = await findVisibleEvent(orgId, access, eventId);
+  if (!event) throw errors.notFound('Event not found');
+  const next = ref === null ? null : await resolveTeamRef(pool, orgId, ref);
+  checkTeamChange(access, event.team_id, next);
+}
+
+/**
  * Only sent fields change (D-023). The merged event is validated as on create, so a timezone-only change re-derives
- * the UTC times from the stored local times. Errors follow 400 → 409 event_cancelled (docs/API.md). L2 update lock.
+ * the UTC times from the stored local times. Errors follow 404 (team_id) → 403 (team change) → 400 →
+ * 409 event_cancelled (docs/API.md, D-062). L2 update lock.
  */
 export async function patchEvent(caller: OrgMember, eventId: string, body: PatchEventBody): Promise<repo.Event> {
+  try {
+    return await patchEventTx(caller, eventId, body);
+  } catch (err) {
+    if (isTeamFkViolation(err)) throw teamNotFound();
+    throw err;
+  }
+}
+
+function patchEventTx(caller: OrgMember, eventId: string, body: PatchEventBody): Promise<repo.Event> {
   return withTransaction(async (client) => {
-    const current = await lockEventAsMember(client, caller, eventId, 'update');
+    const locked = await lockEventAsMember(client, caller, eventId, 'update');
+    const current = locked.event;
+    let access = locked.access;
+    // Team change first: 404 / 403 come before the remaining 400s (invalid_local_time, ends ≤ starts), D-062.
+    let teamId = current.team_id;
+    if (body.team_id !== undefined) {
+      const next = body.team_id === null ? null : await resolveTeamRef(client, caller.orgId, body.team_id);
+      if (next !== current.team_id && next !== null && access.role !== 'owner') {
+        access = await lockedAccess(client, caller, access.role, [current.team_id, next]);
+      }
+      checkTeamChange(access, current.team_id, next);
+      teamId = next;
+    }
     const timesChanged =
       body.timezone !== undefined || body.starts_at_local !== undefined || body.ends_at_local !== undefined;
     const times = timesChanged
@@ -137,6 +266,7 @@ export async function patchEvent(caller: OrgMember, eventId: string, body: Patch
     const row = await repo.updateEvent(client, eventId, {
       title: body.title ?? current.title,
       description: body.description ?? current.description,
+      team_id: teamId,
       timezone: times?.timezone ?? current.timezone,
       starts_at_local: times?.starts_at_local ?? current.starts_at_local,
       ends_at_local: times?.ends_at_local ?? current.ends_at_local,
@@ -150,7 +280,7 @@ export async function patchEvent(caller: OrgMember, eventId: string, body: Patch
 /** 409 event_cancelled → 409 no_ticket_types (SPEC:180–181). Already published → 200, unchanged. L2 update lock. */
 export async function publishEvent(caller: OrgMember, eventId: string): Promise<repo.Event> {
   return withTransaction(async (client) => {
-    const event = await lockEventAsMember(client, caller, eventId, 'update');
+    const { event } = await lockEventAsMember(client, caller, eventId, 'update');
     if (event.status === 'cancelled') throw cancelled();
     if (event.status === 'published') return repo.toEvent(event);
     if ((await repo.countTicketTypes(client, eventId)) === 0) {
@@ -184,7 +314,7 @@ export async function createTicketType(
 ): Promise<repo.TicketType> {
   try {
     return await withTransaction(async (client) => {
-      const event = await lockEventAsMember(client, caller, eventId, 'share');
+      const { event } = await lockEventAsMember(client, caller, eventId, 'share');
       if (await repo.ticketTypeNameTaken(client, eventId, body.name)) throw duplicateName();
       if (event.status === 'cancelled') throw cancelled();
       return repo.toTicketType(await repo.insertTicketType(client, eventId, body));
@@ -207,7 +337,7 @@ export async function patchTicketType(
 ): Promise<repo.TicketType> {
   try {
     return await withTransaction(async (client) => {
-      const event = await lockEventAsMember(client, caller, eventId, 'share');
+      const { event } = await lockEventAsMember(client, caller, eventId, 'share');
       const current = await repo.lockTicketType(client, eventId, ttId);
       if (!current) throw errors.notFound('Ticket type not found');
       const stored = repo.salesBounds(current);

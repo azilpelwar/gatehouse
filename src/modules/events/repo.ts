@@ -14,6 +14,8 @@ export type Event = {
   starts_at: string;
   ends_at: string;
   status: EventStatus;
+  /** CR-1: the event's team, or null when it belongs to no team. */
+  team_id: string | null;
   cover_url: string | null;
   created_at: string;
   updated_at: string;
@@ -43,6 +45,7 @@ export type EventRow = {
   starts_at: Date;
   ends_at: Date;
   status: EventStatus;
+  team_id: string | null;
   created_at: Date;
   updated_at: Date;
 };
@@ -65,7 +68,7 @@ export type TicketTypeRow = {
 };
 
 const EVENT_COLS = `e.id, e.org_id, e.title, e.description, e.timezone, e.starts_at_local, e.ends_at_local,
-  e.starts_at, e.ends_at, e.status, e.created_at, e.updated_at`;
+  e.starts_at, e.ends_at, e.status, e.team_id, e.created_at, e.updated_at`;
 const TT_COLS = `id, event_id, name, price_cents, quantity, max_per_order,
   ${epochMicrosSql('sales_start')} AS sales_start_us, ${epochMicrosSql('sales_end')} AS sales_end_us,
   sold_count, held_count, created_at`;
@@ -94,6 +97,7 @@ export function toEvent(row: EventRow): Event {
     starts_at: row.starts_at.toISOString(),
     ends_at: row.ends_at.toISOString(),
     status: row.status,
+    team_id: row.team_id,
     cover_url: null, // covers arrive in their own slice
     created_at: row.created_at.toISOString(),
     updated_at: row.updated_at.toISOString(),
@@ -126,14 +130,14 @@ export type EventTimes = {
   ends_at: Date;
 };
 
-export async function insertEvent(
-  db: Db,
-  orgId: string,
-  fields: { title: string; description: string } & EventTimes,
-): Promise<EventRow> {
+/** Writable event fields. `team_id` must be a team of the event's org (FK `events_team_fkey`, pg 23503 otherwise). */
+export type EventFields = { title: string; description: string; team_id: string | null } & EventTimes;
+
+export async function insertEvent(db: Db, orgId: string, fields: EventFields): Promise<EventRow> {
   const { rows } = await db.query<EventRow>(
-    `INSERT INTO events AS e (org_id, title, description, timezone, starts_at_local, ends_at_local, starts_at, ends_at)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+    `INSERT INTO events AS e
+       (org_id, title, description, timezone, starts_at_local, ends_at_local, starts_at, ends_at, team_id)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
      RETURNING ${EVENT_COLS}`,
     [
       orgId,
@@ -144,6 +148,7 @@ export async function insertEvent(
       fields.ends_at_local,
       utc(fields.starts_at),
       utc(fields.ends_at),
+      fields.team_id,
     ],
   );
   return rows[0]!;
@@ -176,15 +181,11 @@ export async function lockEvent(
   return rows[0];
 }
 
-export async function updateEvent(
-  db: Db,
-  eventId: string,
-  fields: { title: string; description: string } & EventTimes,
-): Promise<EventRow> {
+export async function updateEvent(db: Db, eventId: string, fields: EventFields): Promise<EventRow> {
   const { rows } = await db.query<EventRow>(
     `UPDATE events e
         SET title = $2, description = $3, timezone = $4, starts_at_local = $5, ends_at_local = $6,
-            starts_at = $7, ends_at = $8, updated_at = clock_timestamp()
+            starts_at = $7, ends_at = $8, team_id = $9, updated_at = clock_timestamp()
       WHERE e.id = $1
       RETURNING ${EVENT_COLS}`,
     [
@@ -196,6 +197,7 @@ export async function updateEvent(
       fields.ends_at_local,
       utc(fields.starts_at),
       utc(fields.ends_at),
+      fields.team_id,
     ],
   );
   return rows[0]!;
@@ -209,23 +211,29 @@ export async function setEventStatus(db: Db, eventId: string, status: EventStatu
   return rows[0]!;
 }
 
-/** All of an org's events, any status, oldest first; `limit` rows after `after` (keyset). */
+/**
+ * An org's events, any status, oldest first; `limit` rows after `after` (keyset). `teams` (CR-1 rule 8): null = all
+ * events, otherwise only events with no team or with one of these teams.
+ */
 export async function listOrgEvents(
   db: Db,
   orgId: string,
+  teams: string[] | null,
   limit: number,
   after: CursorPosition | undefined,
 ): Promise<EventListRow[]> {
-  const select = `SELECT ${EVENT_COLS}, e.created_at::text AS t FROM events e WHERE e.org_id = $1`;
+  const select = `SELECT ${EVENT_COLS}, e.created_at::text AS t FROM events e
+                   WHERE e.org_id = $1 AND ($3::uuid[] IS NULL OR e.team_id IS NULL OR e.team_id = ANY ($3::uuid[]))`;
   const order = 'ORDER BY e.created_at, e.id LIMIT $2';
   const { rows } = after
-    ? await db.query<EventListRow>(`${select} AND (e.created_at, e.id) > ($3::timestamptz, $4::uuid) ${order}`, [
+    ? await db.query<EventListRow>(`${select} AND (e.created_at, e.id) > ($4::timestamptz, $5::uuid) ${order}`, [
         orgId,
         limit,
+        teams,
         after.t,
         after.id,
       ])
-    : await db.query<EventListRow>(`${select} ${order}`, [orgId, limit]);
+    : await db.query<EventListRow>(`${select} ${order}`, [orgId, limit, teams]);
   return rows;
 }
 

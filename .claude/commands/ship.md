@@ -6,6 +6,8 @@ description: "Pre-release checklist: checks, fresh-clone proof, secret scan, doc
 
 Pre-release checklist. Stop and report at the first failure.
 
+0. Change requests: every `- [ ]` under `## CR integration` in docs/PLAN.md is ticked and its named test exists
+   and passes (`grep -n -- '- \[ \] CR-' docs/PLAN.md` returns nothing). Any open item is a FAIL: list them.
 1. `make check` — green.
 2. `make fresh-clone` — clones the repo into a temp dir, runs only `docker compose up`, waits for `/health`, tears down.
    This proves "starts with only docker compose up". If it fails, fix and repeat.

@@ -3,9 +3,10 @@ import { pool } from '../../db/pool.js';
 import { errors } from '../../lib/errors.js';
 import { parseId } from '../../lib/ids.js';
 import { decodeCursor, parseLimit, toPage } from '../../lib/pagination.js';
-import { parseBody } from '../../lib/validate.js';
+import { parseBody, peekField } from '../../lib/validate.js';
+import { idRef } from '../teams/schema.js';
 import { requireAuth } from '../../plugins/auth.js';
-import { loadOrgMember, orgMember } from '../../plugins/org-access.js';
+import { callerAccess, loadOrgMember, orgMember } from '../../plugins/org-access.js';
 import * as repo from './repo.js';
 import { createEventBody, createTicketTypeBody, patchEventBody, patchTicketTypeBody } from './schema.js';
 import * as service from './service.js';
@@ -20,12 +21,16 @@ declare module 'fastify' {
 }
 
 /**
- * After loadOrgMember: an event of another org, an unknown one and a malformed id are all 404, before the body is
- * validated (401 → 404 → 403 → 400 → 409, D-009). The service re-reads the event under its lock.
+ * After loadOrgMember: an event of another org, an unknown one, a malformed id and (CR-1 rule 8) an event of a team
+ * the caller doesn't cover are all 404, before the body is validated (401 → 404 → 403 → 400 → 409, D-009). The
+ * service re-reads the event and the caller's access under its locks.
  */
 async function loadEvent(request: FastifyRequest): Promise<void> {
   const eventId = parseId((request.params as { eventId?: unknown }).eventId, 'Event');
-  if (!(await repo.findEventInOrg(pool, orgMember(request).orgId, eventId))) throw errors.notFound('Event not found');
+  const access = await callerAccess(request);
+  if (!(await service.findVisibleEvent(orgMember(request).orgId, access, eventId))) {
+    throw errors.notFound('Event not found');
+  }
   request.eventId = eventId;
 }
 
@@ -51,6 +56,9 @@ export async function eventRoutes(app: FastifyInstance) {
   const eventPosition = (r: repo.EventListRow) => ({ t: r.t, id: r.id });
 
   app.post('/orgs/:orgId/events', member, async (request, reply) => {
+    // D-062: a readable team_id is checked (404 → 403) before the other fields (400).
+    const ref = peekField(request, 'team_id', idRef);
+    if (ref) await service.precheckCreateTeam(orgMember(request).orgId, await callerAccess(request), ref.value);
     const body = parseBody(request, createEventBody);
     const event = await service.createEvent(orgMember(request), body);
     return reply.code(201).send({ event });
@@ -60,15 +68,24 @@ export async function eventRoutes(app: FastifyInstance) {
     const { orgId } = orgMember(request);
     const scope = `org:${orgId}:events`;
     const { limit, after } = pageQuery(request, secret, scope);
-    const rows = await service.listOrgEvents(orgId, limit, after);
+    const rows = await service.listOrgEvents(orgId, await callerAccess(request), limit, after);
     return toPage(rows, limit, secret, scope, eventPosition, repo.toEvent);
   });
 
   app.get('/orgs/:orgId/events/:eventId', onEvent, async (request) => {
-    return service.getOrgEvent(orgMember(request).orgId, request.eventId!);
+    return service.getOrgEvent(orgMember(request).orgId, await callerAccess(request), request.eventId!);
   });
 
   app.patch('/orgs/:orgId/events/:eventId', onEvent, async (request) => {
+    const ref = peekField(request, 'team_id', idRef.nullable());
+    if (ref) {
+      await service.precheckTeamChange(
+        orgMember(request).orgId,
+        await callerAccess(request),
+        request.eventId!,
+        ref.value,
+      );
+    }
     const body = parseBody(request, patchEventBody);
     return { event: await service.patchEvent(orgMember(request), request.eventId!, body) };
   });

@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { MAX_TZ_LENGTH, isValidTimeZone, parseLocal } from '../../lib/local-time.js';
 import { parseIsoMicros } from '../../lib/micros.js';
 import { NO_NUL, noNul } from '../../lib/validate.js';
+import { idRef } from '../teams/schema.js';
 
 export const EVENT_STATUSES = ['draft', 'published', 'cancelled'] as const;
 export type EventStatus = (typeof EVENT_STATUSES)[number];
@@ -33,16 +34,20 @@ export const createEventBody = z.strictObject({
   timezone,
   starts_at_local: localTime,
   ends_at_local: localTime,
+  // CR-1: optional team; null or absent = no team. Must be a team of this org → else 404 (D-062).
+  team_id: idRef.nullable().default(null),
 });
 export type CreateEventBody = z.infer<typeof createEventBody>;
 
-// Any subset; null is not a value for any of these (D-023), and zod rejects it as a wrong type.
+// Any subset; null is not a value for any of these except team_id (D-023), and zod rejects it as a wrong type.
 export const patchEventBody = z.strictObject({
   title: title.optional(),
   description: description.optional(),
   timezone: timezone.optional(),
   starts_at_local: localTime.optional(),
   ends_at_local: localTime.optional(),
+  // CR-1: null moves the event to no team (owners only).
+  team_id: idRef.nullable().optional(),
 });
 export type PatchEventBody = z.infer<typeof patchEventBody>;
 

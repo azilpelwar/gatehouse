@@ -174,8 +174,9 @@ async function hookOn(org: Org, events: string[] = ['order.paid']) {
   return { path, webhook, secret };
 }
 
-const emitIn = (orgId: string, type: Parameters<typeof emit>[2], data: Record<string, unknown>) =>
-  withTransaction((c) => emit(c, orgId, type, data));
+// Events with no team: every owner webhook receives them (lead webhooks are covered in test/teams.test.ts).
+const emitIn = (orgId: string, type: Parameters<typeof emit>[3], data: Record<string, unknown>) =>
+  withTransaction((c) => emit(c, orgId, UNKNOWN_ID, type, data));
 
 type Attempt = {
   id: string;
@@ -544,7 +545,7 @@ describe('delivery', () => {
     const { path } = await hookOn(org);
     await expect(
       withTransaction(async (c) => {
-        await emit(c, org.orgId, 'order.paid', { order: {} });
+        await emit(c, org.orgId, UNKNOWN_ID, 'order.paid', { order: {} });
         throw new Error('action failed');
       }),
     ).rejects.toThrow('action failed');

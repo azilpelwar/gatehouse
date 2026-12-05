@@ -571,3 +571,107 @@ mentions CLAUDE.md as an allowed harness file), webhook features (lines 45–46,
   and a late record unable to both write attempt *n*.
 - Trade-off: a claim that keeps dying before step 2 (a bug, not a receiver) is claimed again forever, but sends
   nothing. Recovery runs before every claim: one indexed query per round.
+
+## D-062 CR-1 Teams: contract details the addendum leaves open
+- Context: Addendum A (docs/CHANGE-REQUESTS.md, CR-1) defines teams, their endpoints and permissions, but not every
+  shape, status order or edge.
+- Decision:
+  - **Shapes.** `{team}` is `{"team": {...}}` like `{org}` and `{event}`. A team object is `id`, `org_id`, `name`,
+    `parent_team_id`, `created_at` (the addendum names the first three; the other two match every other object).
+    Team names are 1–200 chars after trim, not unique. Lists are oldest first, cursor-paginated like the rest.
+  - **Ids in bodies** (`parent_team_id`, `team_id`, `user_id`): any string is accepted by the schema; one that isn't
+    the id of a resource in this org, a malformed UUID included, is **404** (the addendum says 404 for `team_id`;
+    D-008 treats ids as opaque). A non-string is 400.
+  - **Precedence** (*revised after review*: the first version validated the whole body before looking up body ids,
+    so an unrelated bad field hid a 404/403). The order is 401 → 404 → 403 → 400 → 409 also for body references:
+    when the JSON parses and the reference (`team_id`, `parent_team_id`, `user_id`) has the right type, the route
+    checks its tenant-scoped existence (404) and the authorization that depends on it (403) **before** validating
+    the other fields (`peekField` + `precheck*` in the services, read without locks). Malformed JSON and a
+    wrong-typed reference stay 400; 401 is still first. For team create, an object body with `parent_team_id`
+    absent or null is a root, so a lead gets 403 whatever the other fields are. `team_cycle`, `team_too_deep` and
+    `invalid_local_time` are 400s and come after field validation. The write re-checks all of it under its locks,
+    so a pre-check that raced a change can't let a write through. Team member DELETE: 404 team → 404 user not in it
+    → 403 → 403 last team.
+  - **Empty `PATCH /teams/{id}`** is a 200 no-op, as for every other PATCH here (D-023), though the addendum says
+    "either, or both".
+  - **Lead authority** over team T comes from the highest team on T's path to the root where the caller is `lead`.
+    "Already in a team of that subtree" means a team in *that* team's subtree.
+  - **`team_id` on events.** Create: `null`/absent = no team; staff in teams may pick no team or a team they cover;
+    owners and staff in no team any team; otherwise 403. Change: sending the event's current `team_id` is not a
+    change, so anyone who may edit the event can send it. A real change needs the owner role or leading both teams;
+    anyone else who can see the event gets 403. Staff in no team may *set* any team on create but not change one
+    (literal reading). Order in PATCH: 400 → 404 (team) → 403 → 409 `event_cancelled`.
+  - **`team_id` is public**: it is on every event object, the public event routes included ("returned on every
+    event object").
+- Trade-off: a few precedence orders differ from the strict 401 → 404 → 403 → 400 chain, because those checks need
+  the body; each is listed per endpoint in docs/API.md.
+
+## D-063 Team tree changes are serialised per org
+- Context: two concurrent moves (A under B, B under A) can each pass the cycle check and commit a loop; the same goes
+  for depth checks, and for two leads removing one user from their last two teams.
+- Decision: every team write (create, PATCH, DELETE, member add/remove) first takes the org row `FOR NO KEY UPDATE`.
+  That serialises team writes in one org. It conflicts with member changes (`FOR UPDATE`) and webhook create
+  (`FOR NO KEY UPDATE`), but not with the `FOR KEY SHARE` that event create and FK checks take. The org row stays
+  first in the global lock order (L1). Depth uses no stored column: levels and subtree heights are computed with
+  recursive CTEs (≤ 5 levels; a guard of 10 iterations stops the recursion even on bad data). Team delete relies on
+  the `events_team_fkey` / `teams_parent_fkey` constraints (NO ACTION) as the backstop against an event created
+  with that team while the delete waited: 23503 → 409 `team_not_empty`. On the event side, the same race gives 404.
+- Trade-off: team admin in one org is single-file, which is fine for admin traffic. Tests: concurrent mutual moves
+  (one 200, one `team_cycle`), concurrent last-team removals (one 204, one 403), delete vs event create, all with
+  zero deadlock retries.
+
+## D-064 Team access is re-checked under the caller's membership lock
+- Context: event writes check access in a preHandler, before they queue for the event lock (D-059). A staff member
+  added to their first team meanwhile would otherwise still edit an event they no longer cover.
+- Decision: `lockEventAsMember` re-reads the caller's role and teams right after locking their membership row
+  `FOR SHARE` (L2m), and checks the locked event's `team_id`. A changed team or a changed membership → 404. Team
+  membership changes lock the *target's* membership row `FOR NO KEY UPDATE` (L2t, the user's "access lock"), so
+  they wait for that user's in-flight writes. Writes that start later see the new teams. Reads (lists, details) use
+  the access read at the start of the request.
+- **Moves (L2c)**, *revised after review* (the first version left a window: a write past its access check could
+  commit after a move removed its coverage). Whether a user covers or leads an event depends only on (a) their team
+  memberships, held by L2m/L2t above, and (b) the *path* from the event's team to the root. So every staff event
+  write locks that path `FOR SHARE` (`lockTeamPath`), and for a team change also the new team's path, **before**
+  loading its access. A move updates the moved team's row and a delete removes it, so either one must wait for
+  every in-flight write whose path contains that team. The path is re-read after locking until it is stable, so a
+  move that committed first is seen: the write then checks the new tree, and gets 404 if it lost coverage.
+  - Move first → overlapping write gets 404, nothing written. Write first → the move waits and then follows.
+  - No deadlock: shares don't conflict with each other, and moves and deletes are serialised per org (D-063), so at
+    most one transaction per org wants a team row exclusively. That transaction holds only the org row and memberships
+    `FOR SHARE`/`NO KEY UPDATE`, which no event write waits on after taking L2c.
+  - Owners skip L2c (their access doesn't depend on the tree). Other orgs never touch these rows.
+  - Tests (`test/teams.test.ts` "team moves vs event writes…"): both orders controlled with held row locks, a
+    responsiveness check in another org while a move waits, and a 10-round race, all with zero retries.
+- Trade-off: two small queries and ≤ 5 share locks per staff event write; a move waits for in-flight writes under it.
+
+## D-065 Lead webhooks
+- Context: Addendum A "Leads": a lead creates, lists and deletes their own webhooks, which receive only events they
+  lead when the event fires. Owners' webhooks receive everything.
+- Decision:
+  - `webhooks.lead_user_id`: NULL for webhooks created by an owner (and for every webhook from before CR-1), the
+    creator's id for a lead's. The creator's role at creation fixes it. An owner later demoted keeps an org-wide
+    webhook, and a lead later promoted keeps a lead-scoped one. It isn't in the API object.
+  - Who manages: an owner manages every webhook; staff who are `lead` of at least one team manage their own
+    (others' are 404). Anyone else gets 403, including a former lead: their webhooks stay and receive nothing
+    until they lead an event again, and an owner can delete them. The deliveries list follows the same rule.
+  - Fan-out: `emit(client, orgId, eventId, type, data)` now takes the org event the action concerns. In the
+    triggering transaction it adds a lead's webhook only if that lead is `lead` of the event's team or one of its
+    ancestors **at that moment**. A no-team event reaches owner webhooks only. Every future caller (slices 5–10)
+    passes the event id.
+  - The 50-webhook cap stays per org (leads' webhooks count).
+- Trade-off: one recursive query per emit (≤ 5 levels).
+
+## D-066 CR-1 on routes not built yet
+- Context: orders, refunds, ledger, check-in, attendees, CSV and covers don't exist yet. Rule 8 and the lead rules
+  apply to them.
+- Decision (scheduled in docs/PLAN.md "CR integration"; the shared helper is `src/modules/teams/access.ts`):
+  - every org route taking an event or something inside it → `canSee` → 404; org-wide lists (orders, attendees,
+    ledger, CSV) filter with `eventTeamFilter`;
+  - `GET /orders/{id}` and pay/cancel: org staff who can't see the order's event are "anyone else" → 404, not the
+    SPEC:121 403. Staff who can see it keep 403 for pay/cancel. A buyer always reaches their own order (rule 9);
+  - refunds: owners, or a lead of the order's event. Staff who can see the event but don't lead it → 403; staff who
+    can't see it → 404;
+  - ledger: owners see everything; a lead sees entries whose order's event they lead, and `summary` sums those same
+    entries; other staff → 403;
+  - event cancel stays owner-only (owners see everything, so rule 8 doesn't apply to them; staff → 404 if they can't
+    see the event, else 403).

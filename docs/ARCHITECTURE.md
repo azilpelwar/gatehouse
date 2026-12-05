@@ -11,6 +11,11 @@ erDiagram
     users ||--o{ memberships : has
     orgs ||--o{ memberships : has
     orgs ||--o{ events : owns
+    orgs ||--o{ teams : has
+    teams ||--o{ teams : parent_of
+    teams ||--o{ team_memberships : has
+    memberships ||--o{ team_memberships : "in (CR-1)"
+    teams ||--o{ events : groups
     events ||--o{ ticket_types : has
     events ||--o| event_covers : has
     users ||--o{ orders : places
@@ -69,6 +74,20 @@ erDiagram
         uuid role_changed_by FK "nullable; who last changed role (D-019)"
         timestamptz created_at
     }
+    teams {
+        uuid id PK "UNIQUE (org_id, id): target of same-org FKs (CR-1)"
+        uuid org_id FK "INDEX (org_id, created_at, id)"
+        text name "1..200"
+        uuid parent_team_id FK "nullable = root; FK (org_id, parent_team_id) NO ACTION; depth <= 5 and no cycles checked under the team tree lock (D-063)"
+        timestamptz created_at
+    }
+    team_memberships {
+        uuid team_id PK,FK "FK (org_id, team_id) ON DELETE CASCADE"
+        uuid user_id PK,FK "FK (org_id, user_id) -> memberships ON DELETE CASCADE"
+        uuid org_id "INDEX (org_id, user_id)"
+        text role "CHECK in (lead, member)"
+        timestamptz created_at "INDEX (team_id, created_at, user_id)"
+    }
     events {
         uuid id PK
         uuid org_id FK "INDEX (org_id, created_at, id)"
@@ -80,6 +99,7 @@ erDiagram
         timestamptz starts_at
         timestamptz ends_at "CHECK ends_at > starts_at"
         text status "CHECK in (draft, published, cancelled); partial INDEX (created_at, id) WHERE published"
+        uuid team_id FK "nullable = no team (CR-1); FK (org_id, team_id) NO ACTION; INDEX WHERE NOT NULL"
         timestamptz created_at
         timestamptz updated_at
     }
@@ -175,6 +195,7 @@ erDiagram
         text url
         text_array events
         text secret "needed to sign; never returned after create"
+        uuid lead_user_id FK "nullable = owner webhook (all events); set = that lead's webhook (CR-1, D-065)"
         timestamptz deleted_at "nullable"
         timestamptz created_at
     }
@@ -231,9 +252,11 @@ is re-read and re-checked: never trust a value read before the lock.
 | Level | Lock | Mode |
 |---|---|---|
 | L0 | `pg_advisory_xact_lock(hash(user, scope, idempotency key))` or `hash('login', lower(email))` | exclusive |
-| L1 | `orgs` row (only membership changes) | `FOR UPDATE` |
+| L1 | `orgs` row | `FOR UPDATE` (membership changes), `FOR NO KEY UPDATE` (team tree and team membership changes, webhook create), `FOR KEY SHARE` (event create, webhook delete) |
 | L2 | `events` row | `FOR UPDATE` (edit, publish, cancel) or `FOR SHARE` (everything else that depends on the event's status) |
-| L2m | the caller's `memberships` row, right after L2 (or first when there is no L2) | `FOR SHARE`: re-checks the caller is still a member; their removal waits for this write (D-059) |
+| L2m | the caller's `memberships` row, right after L2 (or first when there is no L2) | `FOR SHARE`: re-checks the caller is still a member and re-reads their team access; their removal or a change to their teams waits for this write (D-059, D-064) |
+| L2c | staff event writes only: the event team's path to the root (and the new team's path on a team change), after L2m | `FOR SHARE`, re-read until stable: no team on the path can be moved or deleted until the write commits (D-064) |
+| L2t | team ops only: the *target* user's `memberships` row, after the caller's L2m | `FOR NO KEY UPDATE`: the target's "access lock" — waits for that user's in-flight event writes (D-064) |
 | L3 | `ticket_types` rows, **sorted by id** | `FOR UPDATE` |
 | L4 | `orders` rows, sorted by id | `FOR UPDATE` |
 | L5 | `tickets` rows, sorted by id | `FOR UPDATE` (or the conditional `UPDATE` itself) |
@@ -265,14 +288,17 @@ an order must include all of that order's types in its L3 batch.
 | Buyer cancel / expiry sweep (per order) | L2 share → L3 **all** the order's types → L4 order → release + promote (L6) |
 | Refund | L0 key → L2 share → L3 **all** the order's types → L4 order → L5 tickets → release + promote (L6) |
 | Event cancel | L2 event **update** → L3 all its types → L4 all its orders → L5 all its tickets → delete L6 |
-| Event create | L1 org `FOR KEY SHARE` (the lock its FK check needs, taken first) → L2m → insert |
-| Ticket type create / PATCH | L2 share (status check) → L2m → L3 the type (PATCH) |
-| Event PATCH / publish | L2 update → L2m |
+| Event create | L1 org `FOR KEY SHARE` (the lock its FK check needs, taken first) → L2m → L2c (staff, with `team_id`) → insert |
+| Ticket type create / PATCH | L2 share (status check) → L2m → L2c (staff) → L3 the type (PATCH) |
+| Event PATCH / publish | L2 update → L2m → L2c (staff; plus the new team's path on a team change) |
 | Check-in | L2 share → L5 `UPDATE tickets ... WHERE code=$1 AND event_id=$2 AND status='valid'` |
 | CSV import | L2 share → L3 named types ∪ types of overdue orders → L4 overdue orders (inline expiry) → insert comp tickets |
 | Waitlist join | L2 share → L3 type ∪ types of overdue orders → L4 overdue orders (inline expiry) → L6 |
 | Waitlist leave | L2 share → L3 type → L6 |
-| Member add / PATCH / DELETE | L1 org update |
+| Member add / PATCH / DELETE | L1 org update (DELETE cascades to the user's `team_memberships`) |
+| Team create / PATCH / DELETE | L1 org `FOR NO KEY UPDATE` → L2m → team row `UPDATE`/`DELETE` (waits for writes holding it at L2c; DELETE: FK check against `events` and child teams) |
+| Team member add / remove | L1 org `FOR NO KEY UPDATE` → L2m (caller) → L2t (target) → insert/delete `team_memberships` |
+| Event create / PATCH with `team_id` | as above; the FK check key-shares the team row last, so a racing team DELETE either sees the event (409) or wins (404) |
 | Login | L0 email lock → count, verify, insert failure |
 
 Interactions this order settles (each has a test in PLAN.md "Interaction tests"):
@@ -291,6 +317,16 @@ Interactions this order settles (each has a test in PLAN.md "Interaction tests")
 - **Inline expiry vs the sweeper / pay on a multi-type order**: all three lock the order's full type set at L3 before
   L4, so they queue on the same first lock. The loser re-reads the status and skips.
 - **Two owners demoting each other**: both take L1, and the second sees one owner left → 409 `last_owner`.
+- **Two team moves forming a cycle** (A under B, B under A): both take L1 `FOR NO KEY UPDATE`; the second sees the
+  first's parent and gets 400 `team_cycle`. Same for depth checks and two leads removing a user from their last two
+  teams (one 204, one 403).
+- **Team move vs an event write that depends on the tree**: the write holds its event team's path `FOR SHARE`
+  (L2c) from its access check to commit, and a move updates a row on that path, so the move waits. A move that commits
+  first is seen when the write locks the path, and the write gets 404 if it lost coverage. Writes in other orgs
+  touch none of these rows.
+- **Team change vs that user's event write**: the write holds the user's membership `FOR SHARE` (L2m) from its access
+  check to commit; the team change needs it `FOR NO KEY UPDATE` (L2t). Whichever is first finishes; a write that
+  queued behind the change re-reads the user's teams and gets 404 if it no longer covers the event.
 - **Same idempotency key twice**: L0 serialises them, and the second replays.
 
 Safety net: a transaction failing with `40P01` (deadlock) or `40001` is retried up to 3 times with jitter. A deadlock

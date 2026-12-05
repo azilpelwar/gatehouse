@@ -10,7 +10,8 @@ Arguments: $ARGUMENTS
 Build ONE slice from docs/PLAN.md, tests first. Independent parts run in parallel subagents; you (the main agent)
 own the plan, the shared files, every DB/test run, the join and the review.
 
-1. Re-read the slice in docs/PLAN.md and its endpoints in docs/API.md.
+1. Re-read the slice in docs/PLAN.md and its endpoints in docs/API.md, including every `[CR-n.k]` line merged into
+   it and the `## CR integration` checklist items for this slice: they are part of the slice's scope and tests.
 2. **Task split (no code yet).** List the slice's tasks, each with the exact files it owns (creates or edits).
    Typical tasks: (a) migration `migrations/NNN_<module>.sql` (next free number), (b) tests `test/<module>.test.ts`
    from the slice's test list, (c) `src/modules/<module>/` schema.ts + repo.ts + service.ts + routes.ts,
@@ -45,7 +46,8 @@ own the plan, the shared files, every DB/test run, the join and the review.
 6. Run the `reviewer` subagent on this slice's diff, then self-review against `harness/rules/security.md` and
    `harness/rules/correctness.md`: ownership in every query? transactions? input limits? Fix anything missing and
    add a test for it.
-7. Update docs/API.md if anything differs from the plan. Mark the slice done in docs/PLAN.md.
+7. Update docs/API.md if anything differs from the plan. Mark the slice done in docs/PLAN.md. Tick each CR checklist
+   item for this slice whose test now passes; list any left unticked and why in the reply.
 8. Do not commit. Start the reply with the review flag: 🔴 if the slice touches auth, money/stock/seats/holds,
    concurrency or expiry (name the queries, locks, limits and status codes to check against SPEC.md), otherwise 🟡
    (name the 2–3 things to spot-check). Then a **Validation** table: one row per subagent task — files, what you checked (spec

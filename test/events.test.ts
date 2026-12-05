@@ -33,6 +33,7 @@ const EVENT_KEYS = [
   'starts_at',
   'starts_at_local',
   'status',
+  'team_id', // CR-1: every event object carries its team (null = no team)
   'timezone',
   'title',
   'updated_at',

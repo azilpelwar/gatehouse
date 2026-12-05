@@ -4,6 +4,7 @@ import { dbNow, pool, withTransaction, type Db } from '../../db/pool.js';
 import { errors } from '../../lib/errors.js';
 import type { CursorPosition } from '../../lib/pagination.js';
 import { lockMembershipShare, lockOrgKeyShare } from '../orgs/repo.js';
+import { leadsAnyTeam } from '../teams/repo.js';
 import * as repo from './repo.js';
 import type { CreateWebhookBody, WebhookEventType } from './schema.js';
 import { checkWebhookUrl, type Resolver } from './ssrf.js';
@@ -15,13 +16,24 @@ export const MAX_WEBHOOKS_PER_ORG = 50;
  * Write start for webhook create/delete (D-059): the org row, then the caller's membership FOR SHARE, re-checked after
  * the route's preHandler. Removed meanwhile → 404; demoted to staff → 403. Create takes the org FOR NO KEY UPDATE so
  * parallel creates count live webhooks one at a time; it doesn't conflict with the KEY SHARE other writes take.
+ *
+ * CR-1: an owner manages every webhook (scope null); a team lead (staff who is `lead` of at least one team) manages
+ * only their own (scope = their user id). Anyone else → 403. Team membership changes lock the member's membership
+ * row FOR NO KEY UPDATE, so the lead check holds until commit.
  */
-async function lockOwner(client: pg.PoolClient, orgId: string, callerId: string, exclusive: boolean): Promise<void> {
+async function lockManager(
+  client: pg.PoolClient,
+  orgId: string,
+  callerId: string,
+  exclusive: boolean,
+): Promise<repo.WebhookScope> {
   const locked = exclusive ? await repo.lockOrgForWebhooks(client, orgId) : await lockOrgKeyShare(client, orgId);
   if (!locked) throw errors.notFound('Org not found');
   const role = await lockMembershipShare(client, orgId, callerId);
   if (!role) throw errors.notFound('Org not found');
-  if (role !== 'owner') throw errors.forbidden();
+  if (role === 'owner') return null;
+  if (await leadsAnyTeam(client, orgId, callerId)) return callerId;
+  throw errors.forbidden();
 }
 
 /** 201 body: the webhook and its secret, which is never shown again (SPEC:321–322). */
@@ -37,30 +49,39 @@ export async function createWebhook(
   if (!check.ok) throw errors.validation(`url: ${check.reason}`);
   const secret = randomBytes(32).toString('hex');
   const webhook = await withTransaction(async (client) => {
-    await lockOwner(client, orgId, callerId, true);
+    const scope = await lockManager(client, orgId, callerId, true);
     if ((await repo.countLiveWebhooks(client, orgId)) >= MAX_WEBHOOKS_PER_ORG) {
       throw errors.validation(`An org can have at most ${MAX_WEBHOOKS_PER_ORG} webhooks; delete one first`);
     }
-    return repo.insertWebhook(client, orgId, body.url, body.events, secret);
+    return repo.insertWebhook(client, orgId, body.url, body.events, secret, scope);
   });
   return { webhook, secret };
 }
 
-export function listWebhooks(orgId: string, limit: number, after: CursorPosition | undefined) {
-  return repo.listWebhooks(pool, orgId, limit + 1, after);
+export function listWebhooks(
+  orgId: string,
+  scope: repo.WebhookScope,
+  limit: number,
+  after: CursorPosition | undefined,
+) {
+  return repo.listWebhooks(pool, orgId, scope, limit + 1, after);
 }
 
-/** Soft delete; pending deliveries stop (D-034). */
+/** Soft delete; pending deliveries stop (D-034). A lead can delete only their own webhooks; others' are 404. */
 export async function deleteWebhook(orgId: string, callerId: string, webhookId: string): Promise<void> {
   await withTransaction(async (client) => {
-    await lockOwner(client, orgId, callerId, false);
-    if (!(await repo.softDeleteWebhook(client, orgId, webhookId))) throw errors.notFound('Webhook not found');
+    const scope = await lockManager(client, orgId, callerId, false);
+    if (!(await repo.softDeleteWebhook(client, orgId, webhookId, scope))) throw errors.notFound('Webhook not found');
     await repo.cancelPendingDeliveries(client, webhookId);
   });
 }
 
-export async function requireWebhook(orgId: string, webhookId: string): Promise<repo.Webhook> {
-  const webhook = await repo.findWebhook(pool, orgId, webhookId);
+export async function requireWebhook(
+  orgId: string,
+  webhookId: string,
+  scope: repo.WebhookScope,
+): Promise<repo.Webhook> {
+  const webhook = await repo.findWebhook(pool, orgId, webhookId, scope);
   if (!webhook) throw errors.notFound('Webhook not found');
   return webhook;
 }
@@ -88,15 +109,18 @@ function withoutCodes(value: unknown): unknown {
  * of the org subscribed to `type` right now; the worker sends them after commit. If the action rolls back, nothing
  * is sent. No subscribers → nothing is written. Returns the event id, or null.
  *
+ * `eventId` is the org event the action is about (every webhook type concerns one): owner webhooks always receive it,
+ * a lead's webhook only if that lead leads the event at this moment (CR-1, D-065).
  * `data` holds API objects as the API returns them (D-033), e.g. `{ order }`.
  */
 export async function emit(
   client: Db,
   orgId: string,
+  eventId: string,
   type: WebhookEventType,
   data: Record<string, unknown>,
 ): Promise<string | null> {
-  const webhookIds = await repo.findSubscribers(client, orgId, type);
+  const webhookIds = await repo.findSubscribers(client, orgId, eventId, type);
   if (webhookIds.length === 0) return null;
   const id = randomUUID();
   const createdAt = await dbNow(client); // D-051: one clock

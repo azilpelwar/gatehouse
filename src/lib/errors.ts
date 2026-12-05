@@ -26,6 +26,10 @@ export type ErrorCode =
   | 'already_on_waitlist'
   | 'already_checked_in'
   | 'ticket_void'
+  // CR-1 Teams
+  | 'team_too_deep'
+  | 'team_cycle'
+  | 'team_not_empty'
   | 'payload_too_large'
   | 'rate_limited'
   | 'internal_error';

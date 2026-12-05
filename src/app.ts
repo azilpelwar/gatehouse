@@ -12,6 +12,7 @@ import { authRoutes } from './modules/auth/routes.js';
 import { eventRoutes } from './modules/events/routes.js';
 import { healthRoutes } from './modules/health/routes.js';
 import { orgRoutes } from './modules/orgs/routes.js';
+import { teamRoutes } from './modules/teams/routes.js';
 import { webhookRoutes } from './modules/webhooks/routes.js';
 import { defaultResolver, type Resolver } from './modules/webhooks/ssrf.js';
 import { WebhookWorker } from './modules/webhooks/worker.js';
@@ -100,6 +101,7 @@ export async function buildApp(opts: BuildAppOptions = {}): Promise<FastifyInsta
       await api.register(healthRoutes);
       await api.register(authRoutes);
       await api.register(orgRoutes);
+      await api.register(teamRoutes);
       await api.register(eventRoutes);
       await api.register(webhookRoutes(resolve));
     },

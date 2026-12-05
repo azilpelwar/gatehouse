@@ -44,6 +44,11 @@ mine with role · non-member GET → 404 · members list · add member: 201, unk
 roles), staff caller 403 · PATCH/DELETE non-member target 404 · last owner demote/remove 409 · **concurrency**: two
 owners demote each other in parallel → exactly one 200, one 409, one owner remains · removed member loses access (404).
 
+### 2b. `teams` — nested teams, team members, team-scoped access (CR-1) ✅ done
+Tables: `teams`, `team_memberships`; columns `events.team_id`, `webhooks.lead_user_id` (migration 010).
+Provides `src/modules/teams/access.ts` (`loadAccess`, `canSee`, `leads`, `eventTeamFilter`, `ledTeamFilter`): every
+later slice uses it for rule 8 and the lead rules. Scope and tests: "CR integration → CR-1" below.
+
 ### 3. `events` — events, ticket types, publish, public routes (cancel comes in slice 9) ✅ done
 Tables: `events`, `ticket_types`.
 Tests: create draft 201, UTC conversion (`2027-03-14T10:00` Toronto → `14:00Z`, after DST) · DST gap
@@ -79,6 +84,10 @@ codes · `/me/orders`, org orders list · expiry (`ORDER_HOLD_SECONDS` small in 
 cancel after `expires_at` 409 · **concurrency**: 50 parallel buyers on 10 units → exactly 10 units held, rest 409;
 20 parallel same-key requests on the **last** units → one order, all 20 responses identical 201 (none `sold_out`);
 multi-type orders in opposite line orders don't deadlock (zero retries).
+- [CR-1.20] `GET /orders/{id}`: staff in a team who don't cover the order's event → 404 (unless buyer); pay/cancel by
+  such staff → 404, not 403; `GET /orgs/{orgId}/orders` filtered with `eventTeamFilter`. Order creation is public
+  (rule 9): a team-restricted staff member buys and reads their own order on any published event.
+- [CR-1.28b] `emit(client, orgId, eventId, 'order.paid', ...)` for free orders passes the order's event id.
 
 ### 6. `payments` — pay, ledger write, tickets, `/me/tickets`
 Tables: `tickets`, `ledger_entries`.
@@ -87,6 +96,8 @@ total, `order.paid` emitted · 4000…0002 → 402, still pending · other card 
 `invalid_card` · pay twice → 409 · pay after `expires_at` → 409 even if still pending · org staff pays someone's
 order → 403, stranger 404 · card number absent from logs and DB · `/me/tickets` by holder email (case-insensitive) ·
 **concurrency**: 20 parallel pays → one 200, one ledger entry, N tickets.
+- [CR-1.28b] `order.paid` emitted with the order's event id (a lead of that event's team receives it, others don't).
+- [CR-1.30] `/me/tickets` and the buyer's own order are unaffected by the buyer's team memberships.
 
 ### 7. `refunds` — refunds and ledger endpoint
 Tables: `refunds`, `refund_tickets`.
@@ -100,6 +111,12 @@ tickets of a mixed order → 0-cent entry, order `partially_refunded` · replay 
 idempotency replay / conflict · ledger: pagination + summary over whole org on every page, net = gross − refunded ·
 **concurrency**: parallel refunds of the same ticket with different keys → one succeeds; parallel buy+pay+refund
 storm → `gross_cents` = Σ ever-paid order totals, `refunded_cents` = Σ refunded ticket prices.
+- [CR-1.25] Refunds: owner, or a lead of the order's event (any ancestor team) → 201. Lead of another team who can
+  still see the event (e.g. a no-team event, or a sibling team they also belong to) → 403; staff who can't see it
+  → 404; non-lead staff → 403. A lead whose lead role was removed → 403 (and replays: access checked first).
+- [CR-1.26] Ledger: owner sees all; lead sees only entries whose order's event they lead, `summary` over exactly those
+  (on every page, same snapshot); staff who lead nothing → 403. Moving an event to another team moves its entries.
+- [CR-1.28b] `order.refunded` emitted with the event id.
 
 ### 8. `waitlist` — join, leave, position, promotion
 Tables: `waitlist_entries`.
@@ -115,6 +132,7 @@ type → promoted order `paid` with ticket + `order.paid` · sales_end passed �
 start → 409 `sales_closed` · raising `quantity` → no promotion · stock goes public only after
 list empty (a buyer racing the release gets `sold_out` while anyone waits) · **concurrency**: 50 parallel joins →
 positions exactly 1..50; a leave racing a promotion → user either promoted or gone, never both, and nobody skipped.
+- [CR-1.28b] `waitlist.promoted` emitted with the event id. [CR-1.30] Waitlist routes are public: teams don't apply.
 
 ### 9. `event-cancel` — cancel an event
 Tests: owner 200, staff 403 · cancel draft OK · all non-void tickets void incl. checked-in · paid orders refunded with
@@ -124,24 +142,31 @@ pending order after a declined card (402) → `cancelled`, no refund, no ledger 
 ticket prices · pending orders
 cancelled · waitlist cleared, no promotion · comps voided, no ledger · `event.cancelled` emitted · second cancel 409 ·
 edit/publish/add ticket type/orders after → 409 `event_cancelled` / 404 public · ledger invariants hold.
+- [CR-1.24] Staff in a team who can't see the event → 404 (before 403); others staff → 403.
+- [CR-1.28b] `event.cancelled` and each `order.refunded` emitted with the event id.
 
 ### 10. `check-in` — check-in, attendees, CSV export
 Tests: valid → 200 checked_in + `checked_in_at` + `ticket.checked_in` emitted · second → 409 `already_checked_in` ·
 void → 409 `ticket_void` · unknown code / other event's code → 404 · **concurrency**: 20 parallel scans → exactly one
 200 · attendees list all statuses, no codes · `?q=` case-insensitive on name/email, `%` and `_` literal · export header
 and rows, formula cells (`=1+1`, `+`, `-`, `@`) neutralised, quotes/newlines in names round-trip · content type.
+- [CR-1.21] Check-in, attendees list and CSV export on an event the caller doesn't cover → 404 (check-in: before the
+  code lookup); covered events work as before.
+- [CR-1.28b] `ticket.checked_in` emitted with the event id.
 
 ### 11. `csv-import` — attendee import
 Tests: 3 valid rows → imported 3, comps with order_id null, no ledger, `remaining` down · invalid rows reported with
 1-based row numbers while valid rows import · unknown ticket type name · header missing column → 400 · not multipart
 → 400 · 1,048,577-byte file → 413 · 1,001 rows → 413 (1,000 OK) · valid rows exceed remaining → 409 `sold_out`, nothing
 created · BOM and quoted fields · cancelled event 409 · staff allowed, non-member 404.
+- [CR-1.22] Import on an event the caller doesn't cover → 404 before the multipart is read (before 413/400).
 
 ### 12. `covers` — upload and serve
 Tables: `event_covers`.
 Tests: PNG and JPEG detected by bytes (wrong filename/content-type ignored) · GIF / text / PNG-named text → 400
 `unsupported_media_type` · 5,242,881 bytes → 413 (5,242,880 OK) · replace · `cover_url` on event, null before ·
 public GET correct `Content-Type` for published, 404 for draft · non-member 404.
+- [CR-1.23] Upload on an event the caller doesn't cover → 404 before 413/400; the public cover GET is unaffected.
 
 ### Interaction tests (`test/interactions.test.ts`, written alongside the slices that make them possible)
 Each fires the two operations in parallel ~20 times and asserts the end state plus zero deadlock retries (D-049):
@@ -175,6 +200,97 @@ preliminary run (2026-12-05, 100 events × 3 types only, no tickets or ledger ye
 events, 10,000 tickets, 5,000 ledger entries; p95 < 500 ms at 50 VUs on the routes in SPEC:347) → `/docs`
 (README, ARCHITECTURE, root `DECISIONS.md` + `HARNESS.md` per D-046) → `/ship` (`make fresh-clone`).
 Addenda will arrive mid-event (SPEC:17): handle each with `/change-request`.
+
+## CR integration
+
+### CR-1 Teams (Addendum A, docs/CHANGE-REQUESTS.md; decisions D-062–D-066)
+
+**Items and where they land** (✅ built in this change · ⬜ scheduled in a slice not built yet)
+
+| Item | Rule | Slices | State |
+|---|---|---|---|
+| CR-1.1 | `POST /teams`: roots owner-only; children by owner or a lead of the parent/ancestor; others 403 | 2b teams | ✅ |
+| CR-1.2 | `GET /teams`: any member, paginated | 2b | ✅ |
+| CR-1.3 | `PATCH /teams/{id}`: owner only; rename / move / make root | 2b | ✅ |
+| CR-1.4 | `team_cycle` on self/descendant parent, also under concurrent moves | 2b | ✅ |
+| CR-1.5 | `team_too_deep` beyond 5 levels, on create and on move | 2b | ✅ |
+| CR-1.6 | `DELETE /teams/{id}`: owner; `team_not_empty` (children or events); memberships removed | 2b | ✅ |
+| CR-1.7 | `GET /teams/{id}/members`: any member, `{user, role}` | 2b | ✅ |
+| CR-1.8 | Add team member: must be an org member, else 404 | 2b | ✅ |
+| CR-1.9 | Add team member twice → 409 `already_member` whatever the role | 2b | ✅ |
+| CR-1.10 | Lead adds only within subtree, only users already in that subtree; never a first team → 403 | 2b | ✅ |
+| CR-1.11 | Remove team member: owner anywhere; not in team → 404 | 2b | ✅ |
+| CR-1.12 | Lead can't remove anyone's last team (self included) → 403, also under concurrency | 2b | ✅ |
+| CR-1.13 | Removing a user from the org removes all their team memberships | 2 orgs (FK cascade) | ✅ |
+| CR-1.14 | `team_id` settable on event create/PATCH, on every event object (public too) | 3 events | ✅ |
+| CR-1.15 | `team_id` not a team of this org → 404 | 3 | ✅ |
+| CR-1.16 | Create: staff in teams → no team or a covered team, else 403; owners and staff in no team any | 3 | ✅ |
+| CR-1.17 | Change `team_id`: owner, or lead of current **and** new team; leads never to null; others 403 | 3 | ✅ |
+| CR-1.18 | Rules 2–4, 6–8 on event routes and the org event list (404, filtered) | 3 | ✅ |
+| CR-1.19 | Staff who leave their last team see every event again | 2b + 3 | ✅ |
+| CR-1.20 | Rule 8 on orders (detail, pay/cancel 404, org orders list) | 5 orders | ⬜ |
+| CR-1.21 | Rule 8 on check-in, attendees, CSV export | 10 check-in | ⬜ |
+| CR-1.22 | Rule 8 on CSV import | 11 csv-import | ⬜ |
+| CR-1.23 | Rule 8 on covers | 12 covers | ⬜ |
+| CR-1.24 | Rule 8 on event cancel | 9 event-cancel | ⬜ |
+| CR-1.25 | Leads refund orders of events they lead | 7 refunds | ⬜ |
+| CR-1.26 | Leads read the ledger: only led events' entries; `summary` over the same | 7 refunds | ⬜ |
+| CR-1.27 | Leads create/list/delete their own webhooks; owners see all; others 403 | 4 webhooks | ✅ |
+| CR-1.28a | Lead webhook receives only events the lead leads at fire time (`emit` filter) | 4 webhooks | ✅ |
+| CR-1.28b | Every emitting action passes its event id to `emit` | 5, 6, 7, 8, 9, 10 | ⬜ |
+| CR-1.29 | Lead removed from team keeps webhooks, which receive nothing until they lead again | 4 webhooks | ✅ |
+| CR-1.30 | Public routes and buyers' own orders/tickets unaffected (rule 9) | 3 ✅; 5, 6, 8 | ⬜ |
+| CR-1.32 | Body references checked (404 → 403) before unrelated field 400s | 2b, 3 | ✅ |
+| CR-1.33 | Team moves vs event writes: move first → write 404; write first → move waits | 2b, 3 | ✅ |
+| CR-1.31 | Data from before CR-1 (no team, org-wide webhooks) reads, lists, updates, receives | 3, 4 | ✅ |
+
+No conflict with SPEC.md beyond what the addendum changes: staff who can't see an event get 404 where SPEC:121 gave
+403 for org staff (D-066).
+
+**Retrofit now (done in this change):** migration `010_teams.sql` → `src/modules/teams/` (repo, access, service,
+routes) → events (`team_id`, visibility in route preHandler and under lock, list filter) → webhooks (`lead_user_id`,
+manager scope, `emit` filter) → `test/teams.test.ts`; `EVENT_KEYS` in `test/events.test.ts` gains `team_id`;
+`emit` calls in `test/webhooks.test.ts` pass an event id.
+
+**Merged into unbuilt slices:** lines tagged `[CR-1.k]` in slices 5–12 above.
+
+**New slices:** 2b `teams` (inserted after orgs, before events; built in this change).
+
+**Checklist** (ticked only when the named test exists and passes)
+- [x] CR-1.1 team create permissions — 2b — test/teams.test.ts:"a lead creates child teams anywhere under the team they lead, but not roots or elsewhere"
+- [x] CR-1.2 team list — 2b — test/teams.test.ts:"any member lists every team, oldest first, paginated; non-member 404"
+- [x] CR-1.3 team PATCH — 2b — test/teams.test.ts:"owner renames and moves a team; null makes it a root; empty body is a no-op"
+- [x] CR-1.4 team_cycle — 2b — test/teams.test.ts:"parent = itself or a descendant → 400 team_cycle", "two owners moving A under B and B under A at once → one 200, one 400 team_cycle (no deadlock)"
+- [x] CR-1.5 team_too_deep — 2b — test/teams.test.ts:"teams nest 5 levels deep; a 6th level → 400 team_too_deep", "a move that would put any team below level 5 → 400 team_too_deep; exactly 5 is fine"
+- [x] CR-1.6 team delete — 2b — test/teams.test.ts:"owner deletes an empty team → 204; its memberships go with it", "a team with child teams or with events (any status) → 409 team_not_empty"
+- [x] CR-1.7 team members list — 2b — test/teams.test.ts:"any org member lists {user, role} in join order; non-member and unknown team 404"
+- [x] CR-1.8 add: org members only — 2b — test/teams.test.ts:"user not in the org (registered, unknown, malformed) → 404 (rule 1)"
+- [x] CR-1.9 add: already_member — 2b — test/teams.test.ts:"already in the team, whatever the role → 409 already_member"
+- [x] CR-1.10 lead add limits — 2b — test/teams.test.ts:"a lead adds members and leads to teams of their subtree, but only users already in that subtree"
+- [x] CR-1.11 remove — 2b — test/teams.test.ts:"owner removes anyone → 204, even from their last team", "404 for a user not in the team; 403 for staff and for leads outside the subtree"
+- [x] CR-1.12 last team — 2b — test/teams.test.ts:"a lead removes from their subtree, never from someone's last team (themselves included)", "two leads removing a user from their two teams at once → one 204, one 403; the user keeps a team"
+- [x] CR-1.13 org removal — 2 — test/teams.test.ts:"removing a user from the org removes them from all its teams"
+- [x] CR-1.14 team_id on events — 3 — test/teams.test.ts:"every event object carries team_id, public routes included"
+- [x] CR-1.15 team_id 404 — 3 — test/teams.test.ts:"team_id of another org, unknown or malformed → 404; not a string → 400"
+- [x] CR-1.16 create rules — 3 — test/teams.test.ts:"owners and staff in no team set any team of the org; staff in teams only teams they cover, or none"
+- [x] CR-1.17 change rules — 3 — test/teams.test.ts:"owner moves an event to any team or to no team", "a lead of both the current and the new team may move it; never to or from no team", "anyone else who can see the event → 403; sending the current team_id is no change"
+- [x] CR-1.18 visibility — 3 — test/teams.test.ts:"a member of Toronto > Music sees no-team and Music events only; the rest are 404 on every event route", "a member of Toronto covers the whole subtree; access never flows up or sideways", "staff in no team see every event; owners see everything whatever their teams", "a staff member's write waiting on the event lock re-checks their teams: added to a team meanwhile → 404"
+- [x] CR-1.19 last team → full access — 3 — test/teams.test.ts:"a staff member removed from their last team sees every event again (rule 3)"
+- [ ] CR-1.20 orders rule 8 — slice 5 — test/orders.test.ts (to write)
+- [ ] CR-1.21 check-in/attendees/CSV rule 8 — slice 10 — test/check-in.test.ts (to write)
+- [ ] CR-1.22 CSV import rule 8 — slice 11 — test/csv-import.test.ts (to write)
+- [ ] CR-1.23 covers rule 8 — slice 12 — test/covers.test.ts (to write)
+- [ ] CR-1.24 event cancel rule 8 — slice 9 — test/event-cancel.test.ts (to write)
+- [ ] CR-1.25 lead refunds — slice 7 — test/refunds.test.ts (to write)
+- [ ] CR-1.26 lead ledger — slice 7 — test/refunds.test.ts (to write)
+- [x] CR-1.27 lead webhook management — 4 — test/teams.test.ts:"a lead creates, lists and deletes only their own webhooks; owners see all; others 403"
+- [x] CR-1.28a lead webhook fan-out — 4 — test/teams.test.ts:"a lead's webhook receives only events they lead at fire time; owner webhooks receive everything"
+- [ ] CR-1.28b emitters pass event id — slices 5–10 — each slice's emit test (to write)
+- [x] CR-1.29 removed lead keeps webhooks — 4 — test/teams.test.ts:"a lead removed from their team keeps the webhook, which receives nothing until they lead again"
+- [ ] CR-1.30 rule 9 (public, buyers' own) — slices 5, 6, 8 — test/orders.test.ts (to write)
+- [x] CR-1.31 old data — 3, 4 — test/teams.test.ts:"events and webhooks inserted without the new columns still read, list, update and receive"
+- [x] CR-1.32 reference 404/403 before unrelated 400s (D-062, review fix) — 2b, 3 — test/teams.test.ts:"precedence: references are checked before unrelated field validation (D-062)" (7 tests)
+- [x] CR-1.33 team moves ordered with hierarchy-dependent event writes, L2c (D-064, review fix) — 2b, 3 — test/teams.test.ts:"move takes effect first: the overlapping write gets 404 and the event is unchanged", "write takes effect first: the move waits for it, then follows; another org stays responsive"
 
 ## Release gates (all must pass before `/ship`; D-052)
 

@@ -39,16 +39,25 @@ export function toAttempt(row: AttemptListRow): DeliveryAttempt {
   };
 }
 
+/**
+ * Whose webhooks a caller may see (CR-1, D-065): null = an org owner, every webhook of the org; a user id = that
+ * team lead, only the webhooks they created.
+ */
+export type WebhookScope = string | null;
+
+/** `leadUserId` null = an owner's org-wide webhook; set = a lead's webhook (receives only events they lead). */
 export async function insertWebhook(
   db: Db,
   orgId: string,
   url: string,
   events: WebhookEventType[],
   secret: string,
+  leadUserId: WebhookScope,
 ): Promise<Webhook> {
   const { rows } = await db.query<WebhookRow>(
-    `INSERT INTO webhooks (org_id, url, events, secret) VALUES ($1, $2, $3, $4) RETURNING ${WEBHOOK_COLS}`,
-    [orgId, url, events, secret],
+    `INSERT INTO webhooks (org_id, url, events, secret, lead_user_id) VALUES ($1, $2, $3, $4, $5)
+     RETURNING ${WEBHOOK_COLS}`,
+    [orgId, url, events, secret, leadUserId],
   );
   return toWebhook(rows[0]!);
 }
@@ -67,20 +76,32 @@ export async function countLiveWebhooks(db: Db, orgId: string): Promise<number> 
   return rows[0]!.n;
 }
 
-/** A live (not deleted) webhook of this org. */
-export async function findWebhook(db: Db, orgId: string, webhookId: string): Promise<Webhook | undefined> {
+/** A live (not deleted) webhook of this org, within the caller's scope. */
+export async function findWebhook(
+  db: Db,
+  orgId: string,
+  webhookId: string,
+  scope: WebhookScope,
+): Promise<Webhook | undefined> {
   const { rows } = await db.query<WebhookRow>(
-    `SELECT ${WEBHOOK_COLS} FROM webhooks WHERE id = $1 AND org_id = $2 AND deleted_at IS NULL`,
-    [webhookId, orgId],
+    `SELECT ${WEBHOOK_COLS} FROM webhooks
+      WHERE id = $1 AND org_id = $2 AND deleted_at IS NULL AND ($3::uuid IS NULL OR lead_user_id = $3::uuid)`,
+    [webhookId, orgId, scope],
   );
   return rows[0] ? toWebhook(rows[0]) : undefined;
 }
 
-/** Soft-deletes a live webhook of this org. False if there was none. */
-export async function softDeleteWebhook(db: Db, orgId: string, webhookId: string): Promise<boolean> {
+/** Soft-deletes a live webhook of this org within the caller's scope. False if there was none. */
+export async function softDeleteWebhook(
+  db: Db,
+  orgId: string,
+  webhookId: string,
+  scope: WebhookScope,
+): Promise<boolean> {
   const { rowCount } = await db.query(
-    `UPDATE webhooks SET deleted_at = clock_timestamp() WHERE id = $1 AND org_id = $2 AND deleted_at IS NULL`,
-    [webhookId, orgId],
+    `UPDATE webhooks SET deleted_at = clock_timestamp()
+      WHERE id = $1 AND org_id = $2 AND deleted_at IS NULL AND ($3::uuid IS NULL OR lead_user_id = $3::uuid)`,
+    [webhookId, orgId, scope],
   );
   return rowCount === 1;
 }
@@ -97,19 +118,22 @@ export async function cancelPendingDeliveries(db: Db, webhookId: string): Promis
 export async function listWebhooks(
   db: Db,
   orgId: string,
+  scope: WebhookScope,
   limit: number,
   after: CursorPosition | undefined,
 ): Promise<WebhookListRow[]> {
-  const select = `SELECT ${WEBHOOK_COLS}, created_at::text AS t FROM webhooks WHERE org_id = $1 AND deleted_at IS NULL`;
+  const select = `SELECT ${WEBHOOK_COLS}, created_at::text AS t FROM webhooks
+                   WHERE org_id = $1 AND deleted_at IS NULL AND ($3::uuid IS NULL OR lead_user_id = $3::uuid)`;
   const order = 'ORDER BY created_at, id LIMIT $2';
   const { rows } = after
-    ? await db.query<WebhookListRow>(`${select} AND (created_at, id) > ($3::timestamptz, $4::uuid) ${order}`, [
+    ? await db.query<WebhookListRow>(`${select} AND (created_at, id) > ($4::timestamptz, $5::uuid) ${order}`, [
         orgId,
         limit,
+        scope,
         after.t,
         after.id,
       ])
-    : await db.query<WebhookListRow>(`${select} ${order}`, [orgId, limit]);
+    : await db.query<WebhookListRow>(`${select} ${order}`, [orgId, limit, scope]);
   return rows;
 }
 
@@ -139,11 +163,31 @@ export async function listAttempts(
 
 // --- Outbox (emit) -----------------------------------------------------------------------------------------------
 
-/** Ids of the org's live webhooks subscribed to this event type. */
-export async function findSubscribers(db: Db, orgId: string, type: WebhookEventType): Promise<string[]> {
+/**
+ * Ids of the org's live webhooks subscribed to this event type that receive it (CR-1, D-065): every owner webhook
+ * (lead_user_id NULL), plus each lead webhook whose lead leads the event right now — the event has a team, and the
+ * lead is `lead` of that team or one of its ancestors. An event with no team reaches no lead webhook.
+ */
+export async function findSubscribers(
+  db: Db,
+  orgId: string,
+  eventId: string,
+  type: WebhookEventType,
+): Promise<string[]> {
   const { rows } = await db.query<{ id: string }>(
-    'SELECT id FROM webhooks WHERE org_id = $1 AND deleted_at IS NULL AND $2 = ANY (events)',
-    [orgId, type],
+    `WITH RECURSIVE up(id, parent, dist) AS (
+       SELECT t.id, t.parent_team_id, 0 FROM events e JOIN teams t ON t.id = e.team_id
+        WHERE e.id = $3 AND e.org_id = $1
+       UNION
+       SELECT t.id, t.parent_team_id, up.dist + 1 FROM teams t JOIN up ON t.id = up.parent WHERE up.dist < 10
+     ),
+     leaders AS (
+       SELECT tm.user_id FROM team_memberships tm JOIN up ON up.id = tm.team_id WHERE tm.role = 'lead'
+     )
+     SELECT w.id FROM webhooks w
+      WHERE w.org_id = $1 AND w.deleted_at IS NULL AND $2 = ANY (w.events)
+        AND (w.lead_user_id IS NULL OR w.lead_user_id IN (SELECT user_id FROM leaders))`,
+    [orgId, type, eventId],
   );
   return rows.map((r) => r.id);
 }

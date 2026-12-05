@@ -33,12 +33,12 @@ always `application/json`, also on CSV and image routes.
 
 | Status | Codes |
 |---|---|
-| 400 | `validation_error`, `invalid_local_time`, `invalid_card`, `max_per_order_exceeded`, `unsupported_media_type` |
+| 400 | `validation_error`, `invalid_local_time`, `invalid_card`, `max_per_order_exceeded`, `unsupported_media_type`, `team_too_deep`, `team_cycle` (CR-1) |
 | 401 | `unauthenticated` |
 | 402 | `payment_declined` |
 | 403 | `forbidden` |
 | 404 | `not_found` |
-| 409 | `email_taken`, `slug_taken`, `already_member`, `last_owner`, `no_ticket_types`, `event_cancelled`, `quantity_below_sold`, `sold_out`, `sales_closed`, `idempotency_conflict`, `invalid_order_state`, `already_refunded`, `ticket_checked_in`, `not_sold_out`, `already_on_waitlist`, `already_checked_in`, `ticket_void` |
+| 409 | `email_taken`, `slug_taken`, `already_member`, `last_owner`, `no_ticket_types`, `event_cancelled`, `quantity_below_sold`, `sold_out`, `sales_closed`, `idempotency_conflict`, `invalid_order_state`, `already_refunded`, `ticket_checked_in`, `not_sold_out`, `already_on_waitlist`, `already_checked_in`, `ticket_void`, `team_not_empty` (CR-1; `already_member` is also used for teams) |
 | 413 | `payload_too_large` |
 | 429 | `rate_limited` |
 | 500 | `internal_error` (generic message, never details) (D-002) |
@@ -52,6 +52,15 @@ So auth, then resource existence/visibility, then role, then body validation, th
 
 **Visibility** (SPEC:62, 67, 119): a non-member gets 404 for everything inside an org; cross-tenant is always 404.
 A member lacking the role gets 403 `forbidden`.
+
+**Team visibility** (CR-1 rule 8, see "Teams"): staff who belong to at least one team get 404 for any event they
+don't *cover*, and for everything inside it, on every org route. Org-wide lists only contain what they cover.
+
+**References in the body** (CR-1, D-062): when the JSON parses and a reference field (`team_id`,
+`parent_team_id`, `user_id`) has the right type, its tenant-scoped existence (404) and the authorization that
+depends on it (403) are checked **before** the other fields are validated (400). Malformed JSON, or a reference of
+the wrong type (number, array, …), stays `400 validation_error`. 401 always comes first. The write re-checks all of
+it under its locks.
 
 ### Pagination (SPEC:86)
 
@@ -81,6 +90,7 @@ Response: `{"items": [...], "next_cursor": "<string>" | null}`. Items are ordere
   "starts_at_local": "2027-03-14T10:00", "ends_at_local": "2027-03-14T12:00",
   "starts_at": "2027-03-14T14:00:00.000Z", "ends_at": "2027-03-14T16:00:00.000Z",
   "status": "draft" | "published" | "cancelled",
+  "team_id": "uuid" | null,     // CR-1: the event's team; null = no team. On every event object, public ones too
   "cover_url": "/api/events/<id>/cover" | null,
   "created_at": "...", "updated_at": "..."
 }
@@ -121,6 +131,12 @@ Response: `{"items": [...], "next_cursor": "<string>" | null}`. Items are ordere
 
 // ledger entry — payment amounts are > 0; refund amounts are >= 0 (a refund of free tickets is a 0-cent entry, D-048)
 {"id": "uuid", "org_id": "uuid", "order_id": "uuid", "type": "payment" | "refund", "amount_cents": 5000, "created_at": "..."}
+
+// team (CR-1)
+{"id": "uuid", "org_id": "uuid", "name": "Music", "parent_team_id": "uuid" | null, "created_at": "..."}
+
+// team member (CR-1)
+{"user": {user}, "role": "lead" | "member"}
 
 // webhook — secret never included
 {"id": "uuid", "org_id": "uuid", "url": "https://hooks.example.com/x", "events": ["order.paid"], "created_at": "..."}
@@ -233,6 +249,74 @@ owners removing each other at once give one `204` and one `404` (D-019).
 
 ---
 
+## Teams (CR-1, Addendum A)
+
+Teams split an org into a tree (a root team is level 1, at most **5** levels). Permissions inherit down the tree.
+Decisions: D-062 (contract details), D-063 (concurrency), D-064 (re-checks under lock), D-065 (lead webhooks),
+D-066 (routes built later).
+
+**Words.** A team's *subtree* is the team plus all its descendants. A user *covers* an event if the event has no
+team, or its team is in the subtree of any team the user belongs to. A user *leads* an event if its team is in the
+subtree of a team where they are `lead`. Nobody leads an event with no team.
+
+**Access rules**
+| Caller | Events they see and manage (event routes, orders, tickets, check-in, attendees, CSV, covers) | Extra |
+|---|---|---|
+| Owner | all, whatever teams they are in | everything, as before |
+| Staff in **no** team | all, as before | none |
+| Staff in ≥ 1 team (`member` or `lead`) | only events they cover; others are **404** on every route, and filtered out of every list | none |
+| `lead` | as the row above | refunds, ledger and webhooks, **only for events they lead** |
+
+Access never flows up or sideways: a member of `Toronto > Music` can't see `Toronto` or `Toronto > Sports` events.
+Public routes, and buyers' access to their own orders and tickets, are not affected.
+
+### `POST /api/orgs/{orgId}/teams` — owner, or lead (child teams only)
+| Field | Type | Rules |
+|---|---|---|
+| `name` | string | required, 1–200 chars after trim |
+| `parent_team_id` | string \| null | optional, default `null` (root). A team of this org → else 404 |
+
+Root teams: owners only. Child teams: owners, or a `lead` of the parent or of any of its ancestors.
+- `201 {"team": {team}}`
+- `401` → `404` (org) → `403` (staff who leads no team) → `404` (parent unknown, other org, or not a UUID) →
+  `403` (lead: root team, i.e. `parent_team_id` absent or null, or parent outside their subtree) →
+  `400 validation_error` → `400 team_too_deep` (would be level 6)
+
+### `GET /api/orgs/{orgId}/teams` — member
+`200` paginated list of `{team}` (all teams of the org, oldest first). · `401` · `404`
+
+### `PATCH /api/orgs/{orgId}/teams/{teamId}` — owner
+Body: `name` and/or `parent_team_id` (`null` makes it a root). Empty body → 200, unchanged (D-062).
+- `200 {"team": {team}}`
+- `401` → `404` (team unknown or other org) → `403` → `404` (parent) → `400 validation_error` →
+  `400 team_cycle` (parent is the team itself or one of its descendants) → `400 team_too_deep` (any team of the
+  moved subtree would end up below level 5)
+
+### `DELETE /api/orgs/{orgId}/teams/{teamId}` — owner
+- `204`; the team's memberships are removed with it
+- `401` → `404` → `403` → `409 team_not_empty` (it has child teams, or events in any status)
+
+### `GET /api/orgs/{orgId}/teams/{teamId}/members` — member
+`200` paginated list of `{"user": {user}, "role": "lead" | "member"}`, in the order they joined. · `401` · `404`
+
+### `POST /api/orgs/{orgId}/teams/{teamId}/members` — owner, or lead of this team or an ancestor
+Body `user_id` (string), `role` (`"lead"` | `"member"`), both required.
+- `201 {"team_id": "uuid", "user": {user}, "role": "lead"}`
+- `401` → `404` (team) → `403` (not owner, and doesn't lead this team or an ancestor) → `404` (`user_id` isn't a
+  member of the org: rule 1) → `403` (lead only: the user is in **no** team yet, since only an owner adds a user to
+  their first team; or the user is in no team of the lead's subtree) → `400 validation_error` (e.g. `role`) →
+  `409 already_member` (already in this team, whatever the role)
+- A user can be in several teams, with one role in each. Owners can be in teams too.
+
+### `DELETE /api/orgs/{orgId}/teams/{teamId}/members/{userId}` — owner, or lead of this team or an ancestor
+- `204`
+- `401` → `404` (team) → `404` (user not in this team) → `403` (not owner, and doesn't lead it) → `403` (lead only:
+  this is the user's **last** team, including a lead removing themselves)
+- A staff member who leaves their last team sees every event again (rule 3), which is why only an owner can remove
+  someone from their last team. Removing a user from the org removes them from all its teams.
+
+---
+
 ## Events and ticket types (SPEC:153–187)
 
 ### Time zone rules (SPEC:168–175)
@@ -256,30 +340,41 @@ owners removing each other at once give one `204` and one `404` (D-019).
 | `timezone` | string | required, IANA |
 | `starts_at_local` | string | required, local wall-clock |
 | `ends_at_local` | string | required, local wall-clock |
+| `team_id` | string \| null | optional (CR-1), default `null` = no team. A team of this org → else 404 |
 
 - `201 {"event": {event}}` with `status: "draft"`, `cover_url: null`
-- `401` → `404` → `400 validation_error | invalid_local_time`
-  (staff and owners both allowed, so no 403 here)
+- `401` → `404` → `404` (`team_id` unknown, other org, or not a UUID) → `403` (CR-1: staff in a team setting a team
+  they wouldn't cover) → `400 validation_error | invalid_local_time`. Owners and staff in no team may set any
+  team; staff in teams may set no team or a team they cover.
 
 ### `GET /api/orgs/{orgId}/events` — member
-`200` paginated, all statuses. · `401` · `404`
+`200` paginated, all statuses. Staff in a team only get events they cover (CR-1). · `401` · `404`
 
 ### `GET /api/orgs/{orgId}/events/{eventId}` — member
 `200 {"event": {event}, "ticket_types": [{ticket_type}, ...]}` any status; ticket types oldest first, not paginated.
-· `401` · `404` (unknown, other org, or caller not member)
+· `401` · `404` (unknown, other org, caller not member, or (CR-1) an event the caller doesn't cover)
+
+Every route below that takes `{eventId}` returns that same 404 for an event the caller doesn't cover, before any
+other check (CR-1 rule 8).
 
 ### `PATCH /api/orgs/{orgId}/events/{eventId}` — owner, staff
 Any subset of the create fields; only sent fields change. `null` for a field → 400. Changing `timezone` alone
 recomputes `starts_at`/`ends_at` from the stored local times; the merged result is validated as on create.
 Empty body → 200, unchanged. Allowed on draft and published events.
+
+`team_id` (CR-1): `null` = no team. Changing it needs the **owner** role, or **leading both** the current and the
+new team (so a lead can't move an event to or from no team). Anyone else who can see the event → 403. Sending the
+event's current `team_id` is not a change.
 - `200 {"event": {event}}`
-- `401` → `404` → `400` → `409 event_cancelled`
+- `401` → `404` → `404` (`team_id` not a team of this org) → `403` (team change not allowed) →
+  `400 validation_error | invalid_local_time` → `409 event_cancelled`
 
 ### `POST /api/orgs/{orgId}/events/{eventId}/publish` — owner, staff
 - `200 {"event": {event}}`; already published → 200, nothing changes
 - `401` → `404` → `409 event_cancelled` → `409 no_ticket_types`
 
 ### `POST /api/orgs/{orgId}/events/{eventId}/cancel` — owner
+CR-1: still owner-only. Staff who can't see the event get 404, the rest 403.
 - `200 {"event": {event}}` with `status: "cancelled"`. Works on drafts and on events that already started.
 - In one transaction (D-037):
   - every non-void ticket (valid or checked_in, comps included) → `void`;
@@ -331,7 +426,15 @@ empty list (`{"items": [], "next_cursor": null}`), not 404.
 
 Event types: `order.paid`, `order.refunded`, `ticket.checked_in`, `waitlist.promoted`, `event.cancelled`.
 
-### `POST /api/orgs/{orgId}/webhooks` — owner
+**Who (CR-1, D-065).** Owners manage every webhook of the org. A team `lead` (staff who is `lead` of at least one
+team) manages only **their own**: they create, list, delete and read deliveries of webhooks they created, and get 404
+for anyone else's. Other members get 403, including a lead who no longer leads any team. Their webhooks are kept
+and receive nothing until they lead events again.
+**What it receives.** An owner's webhook (and every webhook from before CR-1) receives every subscribed event of the
+org. A lead's webhook receives a subscribed event only if, when it fires, the lead leads the event it concerns.
+Events with no team never reach a lead's webhook.
+
+### `POST /api/orgs/{orgId}/webhooks` — owner, lead
 | Field | Type | Rules |
 |---|---|---|
 | `url` | string | ≤ 2,048 chars, scheme `http` or `https`, no userinfo; host must not resolve to a blocked address unless listed in `WEBHOOK_ALLOWED_HOSTS` |
@@ -349,13 +452,14 @@ connects to the vetted IP (no second DNS lookup) to stop DNS rebinding. `WEBHOOK
 (exact, case-insensitive) skip the check, and are accepted at registration without being resolved (the
 receiver may not be up yet). A host that doesn't resolve otherwise is `400`. The stored `url` is returned as sent.
 
-### `GET /api/orgs/{orgId}/webhooks` — owner
-`200` paginated list of `{webhook}` (no secrets). · `401` → `404` → `403`
+### `GET /api/orgs/{orgId}/webhooks` — owner, lead
+`200` paginated list of `{webhook}` (no secrets): all of the org's for an owner, only their own for a lead.
+· `401` → `404` → `403`
 
-### `DELETE /api/orgs/{orgId}/webhooks/{webhookId}` — owner
-`204`; pending deliveries for it stop. · `401` → `404` → `403`
+### `DELETE /api/orgs/{orgId}/webhooks/{webhookId}` — owner, lead (own only)
+`204`; pending deliveries for it stop. · `401` → `404` (incl. another lead's or an owner's webhook, for a lead) → `403`
 
-### `GET /api/orgs/{orgId}/webhooks/{webhookId}/deliveries` — owner
+### `GET /api/orgs/{orgId}/webhooks/{webhookId}/deliveries` — owner, lead (own only)
 `200` paginated list of attempts, oldest first (`status_code` null when there was no response). · `401` → `404` → `403`.
 A deleted webhook, an unknown id and another org's webhook are all `404`.
 
@@ -442,6 +546,8 @@ Body `card_number` (string).
 
 ### `GET /api/orders/{orderId}` — buyer, or owner/staff of the event's org
 `200 {"order": {order}, "tickets": [...]}` · `401` · `404`. Codes included only if the caller is the buyer.
+CR-1: staff in a team who don't cover the order's event get 404 unless they are the buyer. The same holds for pay
+and cancel: such staff are "anyone else" (404), not org staff (403) (D-066).
 
 ### `GET /api/me/orders` — auth
 `200` paginated list of the caller's orders (`{order}` objects), all statuses.
@@ -452,6 +558,7 @@ with `code`.
 
 ### `GET /api/orgs/{orgId}/orders` — owner, staff
 `200` paginated list of `{order}` for all of the org's events, all statuses. · `401` · `404`
+CR-1: staff in a team only get orders of events they cover.
 
 ### Expiry
 A background sweeper (every 1 s) marks `pending` orders with `expires_at ≤ now` as `expired` and releases their
@@ -465,7 +572,8 @@ ARCHITECTURE "Lock order").
 
 ## Refunds, ledger and waitlist (SPEC:241–274)
 
-### `POST /api/orgs/{orgId}/orders/{orderId}/refunds` — owner
+### `POST /api/orgs/{orgId}/orders/{orderId}/refunds` — owner, or lead of the order's event (CR-1)
+CR-1: staff in a team who don't cover the order's event → 404. Staff who can see it but don't lead it → 403.
 Header `Idempotency-Key` (same rules as orders). Body `ticket_ids`: 1–1,000 strings, duplicates removed.
 Same per-key advisory lock as orders, with scope `refund` (D-031).
 1. `401` → `404` (non-member, or order not for this org's events) → `403` (staff). Access checks always apply,
@@ -482,7 +590,9 @@ Same per-key advisory lock as orders, with scope `refund` (D-031).
   `order.refunded` fires.
 - Free orders (total 0, status `paid`) can be refunded like any paid order: refund and ledger entry of 0 cents.
 
-### `GET /api/orgs/{orgId}/ledger` — owner
+### `GET /api/orgs/{orgId}/ledger` — owner, or lead (CR-1)
+CR-1: for a lead, `items` hold only entries whose order's event they lead, and `summary` sums exactly those entries.
+Other staff → 403.
 `200 {"items": [{ledger entry}], "next_cursor": ..., "summary": {"gross_cents": n, "refunded_cents": n, "net_cents": n}}`.
 `summary` covers the whole org whatever page is requested. Items and summary are read in one `REPEATABLE READ`
 snapshot so they agree with each other. 0-cent refund entries appear in `items` and add 0 to the summary.
@@ -544,6 +654,8 @@ moment as a promotion is either promoted (and not on the list) or gone (and the 
 ---
 
 ## Check-in, attendees, CSV, covers (SPEC:276–315)
+
+CR-1: every route here takes an event, so staff in a team get 404 for events they don't cover (rule 8).
 
 ### `POST /api/orgs/{orgId}/events/{eventId}/check-in` — owner, staff
 Body `code` (string, 1–200 chars).
