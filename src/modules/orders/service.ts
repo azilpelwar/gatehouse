@@ -135,11 +135,45 @@ async function checkTypesBelong(client: pg.PoolClient, eventId: string, body: Cr
   if (bad >= 0) throw errors.validation(`items.${bad}.ticket_type_id: must be a ticket type of this event`);
 }
 
+/** Rounds of "lock, rediscover, widen the lock set" before inline expiry settles for what it holds (D-079). */
+const MAX_EXPIRY_LOCK_ROUNDS = 4;
+
 /**
- * Inline expiry, two phases (D-053, docs/ARCHITECTURE.md). Phase 1 (no locks): overdue pending orders holding any
- * requested type, with all their items. Phase 2: L3 on requested ∪ their types in one sorted statement, then L4 on
- * those orders sorted; each still pending and overdue (clock_timestamp(), D-051) is expired. Returns the requested
- * types' rows as they stand after expiry, all held at L3.
+ * Overdue pending orders holding any requested type, with all their items, sized by the request's need plus the
+ * people already waiting on each type (released units go to them first, FIFO promotion, D-036, D-077). Without the
+ * waiting count, one expired unit would go to the head of the list and a second overdue unit would stay hidden,
+ * giving a buyer a false sold_out or letting a join in although a unit is free. Bounded by the request plus the
+ * demand already queued on its types (D-070, D-077).
+ */
+async function discoverOverdue(
+  client: pg.PoolClient,
+  wanted: { ticket_type_id: string; need: number }[],
+): Promise<repo.ItemRow[]> {
+  const waiting = await countWaiting(
+    client,
+    wanted.map((w) => w.ticket_type_id),
+  );
+  const sized = wanted.map((w) => ({
+    ticket_type_id: w.ticket_type_id,
+    need: w.need + (waiting.get(w.ticket_type_id) ?? 0),
+  }));
+  const maxOrders = sized.reduce((n, w) => n + w.need, 0);
+  return repo.findOverdueItems(client, sized, maxOrders);
+}
+
+/**
+ * Inline expiry (D-053, D-077, D-079, docs/ARCHITECTURE.md). Returns the requested types' rows as they stand after
+ * expiry, all held at L3.
+ * 1. Discover without locks: which overdue orders, and so which extra types, the L3 batch must include.
+ * 2. SAVEPOINT, then L3 on requested ∪ those types, one sorted statement.
+ * 3. Discover AGAIN under L3. Joins and promotions on the requested types hold their L3 lock, so the waiting counts
+ *    are now exact, and the overdue holds are re-read with the clock after the lock: demand that grew (or holds that
+ *    became overdue) since step 1 is seen here. If an order found now has a type outside the batch, ROLLBACK TO
+ *    SAVEPOINT releases the L3 locks taken in step 2 (Postgres releases locks taken after a savepoint), the batch is
+ *    widened and step 2 runs again: a new L3 lock is never taken while holding L3 rows out of order, nor after L4.
+ *    After MAX_EXPIRY_LOCK_ROUNDS, orders with outside types are left to the sweeper (≤ 1 s), as before.
+ * 4. L4 on those orders, sorted; each still pending and overdue after every lock (clock_timestamp(), D-051, D-070) is
+ *    expired, releasing its units to the waitlist first.
  */
 export async function lockTypesExpiringOverdue(
   client: pg.PoolClient,
@@ -147,41 +181,42 @@ export async function lockTypesExpiringOverdue(
   holdSeconds: number,
 ): Promise<TicketTypeRow[]> {
   const requested = wanted.map((w) => w.ticket_type_id);
-  // Released units go to the people already waiting first (FIFO promotion, D-036), so the request's own need only
-  // starts after theirs: per type, discover up to need + waiting overdue holds (D-077). Without this, one expired
-  // unit would go to the head of the list and a second overdue unit would stay hidden, giving a false sold_out to a
-  // buyer or letting a join in although a unit is free (not_sold_out). Read unlocked like the rest of phase 1.
-  const waiting = await countWaiting(client, requested);
-  const sized = wanted.map((w) => ({
-    ticket_type_id: w.ticket_type_id,
-    need: w.need + (waiting.get(w.ticket_type_id) ?? 0),
-  }));
-  // Bounded by the request plus the demand already queued on its types (D-070, D-077).
-  const maxOrders = sized.reduce((n, w) => n + w.need, 0);
-  const overdueItems = await repo.findOverdueItems(client, sized, maxOrders);
+  const lockSet = new Set(requested);
+  for (const item of await discoverOverdue(client, wanted)) lockSet.add(item.ticket_type_id);
+
+  let overdueItems: repo.ItemRow[];
+  let lockIds: string[];
+  let types: TicketTypeRow[];
+  for (let round = 1; ; round++) {
+    lockIds = sortedIds(lockSet);
+    await client.query('SAVEPOINT inline_expiry_locks');
+    types = await repo.lockTicketTypes(client, lockIds);
+    overdueItems = await discoverOverdue(client, wanted);
+    const outside = overdueItems.filter((i) => !lockSet.has(i.ticket_type_id));
+    if (outside.length === 0 || round >= MAX_EXPIRY_LOCK_ROUNDS) break;
+    await client.query('ROLLBACK TO SAVEPOINT inline_expiry_locks');
+    for (const item of outside) lockSet.add(item.ticket_type_id);
+  }
+  await client.query('RELEASE SAVEPOINT inline_expiry_locks'); // keeps the locks; only ends the savepoint
+
   const byOrder = new Map<string, repo.ItemRow[]>();
   for (const item of overdueItems) {
     const list = byOrder.get(item.order_id);
     if (list) list.push(item);
     else byOrder.set(item.order_id, [item]);
   }
-  const lockIds = sortedIds([...requested, ...overdueItems.map((i) => i.ticket_type_id)]);
-  const lockedTypes = new Set(lockIds);
-  let types = await repo.lockTicketTypes(client, lockIds);
-  if (byOrder.size > 0) {
-    const lockedOrders = await repo.lockOrders(client, sortedIds(byOrder.keys()));
+  // Only orders whose every type is in the batch: never L3 after L4.
+  const eligible = sortedIds(
+    [...byOrder].filter(([, items]) => items.every((i) => lockSet.has(i.ticket_type_id))).map(([id]) => id),
+  );
+  if (eligible.length > 0) {
+    const lockedOrders = await repo.lockOrders(client, eligible);
     // Every lock is held now: read the clock (D-051).
     const overdue = await repo.overdueAfterLocks(
       client,
       lockedOrders.map((o) => o.id),
     );
-    const expiring = lockedOrders.filter(
-      (o) =>
-        o.status === 'pending' &&
-        overdue.has(o.id) &&
-        // order_items is immutable, so phase 1 saw all of them; this guards the "never L3 after L4" rule anyway.
-        byOrder.get(o.id)!.every((i) => lockedTypes.has(i.ticket_type_id)),
-    );
+    const expiring = lockedOrders.filter((o) => o.status === 'pending' && overdue.has(o.id));
     if (expiring.length > 0) {
       await expireLocked(
         client,

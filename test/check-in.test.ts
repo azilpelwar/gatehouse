@@ -677,6 +677,9 @@ describe('GET /api/orgs/{orgId}/events/{eventId}/attendees.csv', () => {
       ' =1', // line separator, then =
       '​@x', // zero-width space, then @
       'Balcony, "Upper"', // ordinary: quotes and comma round-trip
+      ' \u200b=1', // space, zero-width space, then =
+      '\u00a0\u2060\t＠x', // NBSP, word joiner, TAB, then full-width @
+      ' \u200bLobby', // whitespace + invisible before ordinary text: unchanged
     ];
     const event = await newEvent(org, { typeNames: typeNames.map((_, i) => `Type ${i}`) });
     for (const [i, t] of event.types.entries()) {
@@ -703,7 +706,18 @@ describe('GET /api/orgs/{orgId}/events/{eventId}/attendees.csv', () => {
       ['﹢1', "'﹢1"],
       ['﹣1', "'﹣1"],
       ['﹫x', "'﹫x"],
+      // Whole leading runs of whitespace, controls and invisible format characters, mixed, before a trigger.
+      [' \u200b=1+1', "' \u200b=1+1"],
+      ['\u00a0\u2060+1', "'\u00a0\u2060+1"],
+      ['\u3000\ufeff\u200b@x', "'\u3000\ufeff\u200b@x"],
+      [' \u202e－1', "' \u202e－1"],
+      [' \u00a0\t\u200b＝1', "' \u00a0\t\u200b＝1"],
+      ['\u2003\n\u200d=SUM(1)', "'\u2003\n\u200d=SUM(1)"],
       // Ordinary text is untouched.
+      [' \u200bhello', ' \u200bhello'],
+      ['Hello\u200b=1', 'Hello\u200b=1'],
+      ['Ann-Marie', 'Ann-Marie'],
+      ['user@example', 'user@example'],
       ['Zoë 日本語', 'Zoë 日本語'],
       ['A = B', 'A = B'],
       ['1+1', '1+1'],
@@ -737,7 +751,16 @@ describe('GET /api/orgs/{orgId}/events/{eventId}/attendees.csv', () => {
         '',
       ]);
     }
-    const expectedTypeCells = [`'＝HYPERLINK("http://x","y")`, "' -1", "' =1", "'​@x", 'Balcony, "Upper"'];
+    const expectedTypeCells = [
+      `'＝HYPERLINK("http://x","y")`,
+      "' -1",
+      "'\u2028=1",
+      "'\u200b@x",
+      'Balcony, "Upper"',
+      "' \u200b=1",
+      "'\u00a0\u2060\t＠x",
+      ' \u200bLobby',
+    ];
     for (const [i, b] of typeBuys.entries()) {
       expect(byId.get(b.tickets[0]!.id)!.slice(2, 4)).toEqual(['Type Holder', expectedTypeCells[i]]);
     }
